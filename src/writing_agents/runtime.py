@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import time
@@ -15,12 +16,16 @@ from src.rag_service import retrieve_context
 
 from . import project_db
 from .definitions import get_agent_definition
+from .advanced.parallel import run_parallel_sync
+from .advanced.router import AgentRouter
 from .schemas import (
     ArticleRequest,
     ApprovalDecision,
     CharacterProfile,
     DraftArticle,
     OutlineSection,
+    MergePolicy,
+    ParallelTask,
     ResearchBrief,
     ReviewIssue,
     ReviewReport,
@@ -611,27 +616,26 @@ def run_research(
     plan: WritingPlan,
     selected_doc_ids: list[str] | None,
     registry: _SourceRegistry,
+    branch_records: list[dict[str, Any]] | None = None,
 ) -> list[ResearchBrief]:
     agent = get_agent_definition("researcher")
     settings = get_settings()
     briefs: list[ResearchBrief] = []
 
-    for query in plan.research_queries:
+    def execute_query(query: str) -> dict[str, Any]:
         contexts = retrieve_context(
             query,
             top_k=settings.top_k,
             max_distance=settings.max_distance,
             selected_doc_ids=selected_doc_ids,
         )
-        sources = [registry.add_context(context) for context in contexts]
-        if sources:
+        if contexts:
             context_payload = [
                 {
-                    "source_id": source.source_id,
-                    "file_name": source.file_name,
-                    "text": source.text,
+                    "file_name": context.get("source", "未知来源"),
+                    "text": context.get("text", ""),
                 }
-                for source in sources
+                for context in contexts
             ]
             payload = _generate_json(
                 system_prompt=agent.system_prompt,
@@ -647,7 +651,68 @@ def run_research(
                 "key_points": [],
                 "open_questions": ["没有检索到相关本地资料。"],
             }
-        briefs.append(_normalize_research_brief(query, payload, sources))
+        return {"query": query, "contexts": contexts, "payload": payload}
+
+    async def worker(task: ParallelTask) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            execute_query,
+            _as_text(task.payload.get("query")),
+        )
+
+    tasks = [
+        ParallelTask(
+            task_id=f"research_{index}",
+            agent_id="researcher",
+            payload={"query": query},
+            order=index,
+        )
+        for index, query in enumerate(plan.research_queries)
+    ]
+    results = run_parallel_sync(
+        tasks,
+        worker,
+        max_parallelism=min(4, max(1, len(tasks))),
+        merge_policy=MergePolicy(
+            allow_partial=True,
+            minimum_successes=0,
+            deterministic_order=True,
+        ),
+    )
+    if branch_records is not None:
+        branch_records.extend(asdict(result) for result in results)
+    for result in results:
+        if result.status != "completed":
+            query = _as_text(
+                next(
+                    task.payload["query"]
+                    for task in tasks
+                    if task.task_id == result.task_id
+                )
+            )
+            briefs.append(
+                _normalize_research_brief(
+                    query,
+                    {
+                        "key_points": [],
+                        "open_questions": [
+                            f"并行调研分支失败：{result.error_message}"
+                        ],
+                    },
+                    [],
+                )
+            )
+            continue
+        output = result.output
+        sources = [
+            registry.add_context(context) for context in output["contexts"]
+        ]
+        briefs.append(
+            _normalize_research_brief(
+                output["query"],
+                output["payload"],
+                sources,
+            )
+        )
     return briefs
 
 
@@ -686,6 +751,96 @@ def generate_character_profile(
         ),
     )
     return _normalize_character_profile(character_name, payload, sources)
+
+
+def generate_character_profiles_parallel(
+    plan: WritingPlan,
+    selected_doc_ids: list[str] | None,
+    registry: _SourceRegistry,
+) -> tuple[list[CharacterProfile], list[dict[str, Any]]]:
+    settings = get_settings()
+    agent = get_agent_definition("character_curator")
+
+    def execute_character(name: str) -> dict[str, Any]:
+        query = f"{name} 背景 生平 时间线 关键事件 动机 冲突 {plan.angle}"
+        contexts = retrieve_context(
+            query,
+            top_k=max(settings.top_k, 5),
+            max_distance=settings.max_distance,
+            selected_doc_ids=selected_doc_ids,
+        )
+        if not contexts:
+            return {"name": name, "contexts": [], "payload": {}}
+        payload = _generate_json(
+            system_prompt=agent.system_prompt,
+            user_prompt=(
+                "请只根据 contexts 为人物生成 CharacterProfile JSON，字段包含 "
+                "background, timeline, motivations, conflicts, evidence_gaps。"
+                "不得推测。\n\n"
+                f"character_name={name}\ncontexts={_json(contexts)}"
+            ),
+        )
+        return {"name": name, "contexts": contexts, "payload": payload}
+
+    async def worker(task: ParallelTask) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            execute_character,
+            _as_text(task.payload["name"]),
+        )
+
+    tasks = [
+        ParallelTask(
+            task_id=f"character_{index}",
+            agent_id="character_curator",
+            payload={"name": name},
+            order=index,
+        )
+        for index, name in enumerate(plan.character_targets)
+    ]
+    results = run_parallel_sync(
+        tasks,
+        worker,
+        max_parallelism=min(4, max(1, len(tasks))),
+        merge_policy=MergePolicy(
+            allow_partial=True,
+            minimum_successes=0,
+            deterministic_order=True,
+        ),
+    )
+    profiles = []
+    for result in results:
+        if result.status != "completed":
+            name = _as_text(
+                next(
+                    task.payload["name"]
+                    for task in tasks
+                    if task.task_id == result.task_id
+                )
+            )
+            profiles.append(
+                _normalize_character_profile(
+                    name,
+                    {
+                        "evidence_gaps": [
+                            f"并行人物分支失败：{result.error_message}"
+                        ]
+                    },
+                    [],
+                )
+            )
+            continue
+        output = result.output
+        sources = [
+            registry.add_context(context) for context in output["contexts"]
+        ]
+        profiles.append(
+            _normalize_character_profile(
+                output["name"],
+                output["payload"],
+                sources,
+            )
+        )
+    return profiles, [asdict(result) for result in results]
 
 
 def generate_draft(
@@ -1081,14 +1236,16 @@ def _profiles_rework_output(
     selected_doc_ids: list[str] | None,
     registry: _SourceRegistry,
 ) -> tuple[dict[str, Any], str]:
-    profiles = [
-        generate_character_profile(name, plan, selected_doc_ids, registry)
-        for name in plan.character_targets
-    ]
+    profiles, branch_results = generate_character_profiles_parallel(
+        plan,
+        selected_doc_ids,
+        registry,
+    )
     return (
         {
             "character_profiles": [asdict(item) for item in profiles],
             "source_catalog": [asdict(item) for item in registry.all()],
+            "branch_results": branch_results,
         },
         "\n\n".join(format_character_profile_markdown(item) for item in profiles),
     )
@@ -1111,6 +1268,21 @@ def run_writing_project(
     }:
         return _workflow_state(project_id)
     request = _request_from_dict(project["request"])
+    metrics = project_db.project_metrics(project_id)
+    if (
+        metrics["model_calls"] >= 30
+        or metrics["duration_ms"] >= 600_000
+    ) and _approval_resolution(project_id, "manual_intervention") is None:
+        return _pause_for_approval(
+            project_id,
+            checkpoint="manual_intervention",
+            status="waiting_manual_intervention",
+            payload={
+                "reason": "执行预算已耗尽",
+                "metrics": metrics,
+            },
+            progress_callback=progress_callback,
+        )
     _preflight_project(project_id, request)
     selected_doc_ids = request.selected_doc_ids or None
 
@@ -1139,6 +1311,27 @@ def run_writing_project(
             progress_callback=progress_callback,
         )
     plan = _apply_plan_approval(plan, plan_approval)
+    router_decision = AgentRouter().route(
+        has_sources=True,
+        character_count=len(plan.character_targets),
+        needs_review=True,
+    )
+    _execute_step(
+        project_id,
+        step_id="route",
+        step_order=15,
+        agent_id="chief_editor",
+        input_payload={"plan": asdict(plan)},
+        action=lambda: (
+            {"router_decision": asdict(router_decision)},
+            (
+                "### RouterDecision\n\n"
+                f"- Agent：{'、'.join(router_decision.selected_agents)}\n"
+                f"- 原因：{router_decision.reason}"
+            ),
+        ),
+        progress_callback=progress_callback,
+    )
 
     registry = _SourceRegistry()
     research_output = _execute_step(
@@ -1166,36 +1359,34 @@ def run_writing_project(
         ]
     )
 
-    character_profiles: list[CharacterProfile] = []
-    for index, character_name in enumerate(plan.character_targets, start=1):
-        step_id = f"character_{index}"
-        profile_output = _execute_step(
-            project_id,
-            step_id=step_id,
-            step_order=30 + index,
-            agent_id="character_curator",
-            input_payload={
-                "character_name": character_name,
-                "selected_doc_ids": request.selected_doc_ids,
-            },
-            action=lambda name=character_name: _character_step_output(
-                name,
-                plan,
-                selected_doc_ids,
-                registry,
-            ),
-            progress_callback=progress_callback,
-        )
-        character_profiles.append(
-            _character_profile_from_dict(profile_output["character_profile"])
-        )
-        registry = _SourceRegistry(
-            [
-                _source_from_dict(item)
-                for item in _as_list(profile_output.get("source_catalog"))
-                if isinstance(item, dict)
-            ]
-        )
+    profile_output = _execute_step(
+        project_id,
+        step_id="characters_parallel",
+        step_order=30,
+        agent_id="character_curator",
+        input_payload={
+            "character_names": plan.character_targets,
+            "selected_doc_ids": request.selected_doc_ids,
+        },
+        action=lambda: _profiles_rework_output(
+            plan,
+            selected_doc_ids,
+            registry,
+        ),
+        progress_callback=progress_callback,
+    )
+    character_profiles = [
+        _character_profile_from_dict(item)
+        for item in _as_list(profile_output.get("character_profiles"))
+        if isinstance(item, dict)
+    ]
+    registry = _SourceRegistry(
+        [
+            _source_from_dict(item)
+            for item in _as_list(profile_output.get("source_catalog"))
+            if isinstance(item, dict)
+        ]
+    )
 
     profile_approval = _approval_resolution(project_id, "profiles")
     if project["approval_mode"] and profile_approval is None:
@@ -1573,11 +1764,18 @@ def _research_step_output(
     selected_doc_ids: list[str] | None,
     registry: _SourceRegistry,
 ) -> tuple[dict[str, Any], str]:
-    briefs = run_research(plan, selected_doc_ids, registry)
+    branch_results: list[dict[str, Any]] = []
+    briefs = run_research(
+        plan,
+        selected_doc_ids,
+        registry,
+        branch_results,
+    )
     return (
         {
             "research_briefs": [asdict(item) for item in briefs],
             "source_catalog": [asdict(item) for item in registry.all()],
+            "branch_results": branch_results,
         },
         format_research_briefs_markdown(briefs),
     )

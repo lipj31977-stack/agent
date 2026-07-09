@@ -24,6 +24,9 @@
 - 审核按问题类型动态路由，最多自动返工两轮；
 - 可切换自研多 Agent、LangGraph 多 Agent和单 Agent 基线；
 - 提供固定案例、引用有效率、路由正确率、耗时和调用次数评测。
+- 调研问题和人物档案支持有界并行、超时、取消和部分失败；
+- 提供子图、工具权限、Router/Handoff、长期记忆、冲突仲裁和预算组件；
+- 提供 FastAPI、SSE 事件流、后台任务和 Docker Compose 部署入口。
 
 ## Streamlit 是否稳定
 
@@ -241,6 +244,30 @@ pytest -q
 ```
 
 自动化测试使用 mock 模型和临时 SQLite，不会消耗 Qwen API 额度。
+
+## 进阶教程
+
+12 章循序教程位于 `docs/tutorials/`，从并行 Agent、子图、工具注册开始，
+逐步覆盖记忆、冲突、预算、评测、故障注入、后台任务和部署。
+
+启动 API：
+
+```powershell
+conda activate local-rag-qwen
+uvicorn src.api:app --reload
+```
+
+接口文档默认位于 `http://127.0.0.1:8000/docs`。
+
+容器化演示：
+
+```powershell
+Copy-Item .env.production.example .env
+docker compose up --build
+```
+
+> 当前运行时仍默认使用 SQLite 和进程内后台执行器。Compose 中的 PostgreSQL/Redis
+> 是明确的生产迁移边界，不代表当前版本已经支持多节点分布式一致性。
 
 ## 后续改进建议
 

@@ -117,20 +117,22 @@ def test_complete_character_workflow_and_stable_citations(
 
     assert result.status == "completed_with_warnings"
     profile_step = next(
-        item for item in project["steps"] if item["step_id"] == "character_1"
+        item
+        for item in project["steps"]
+        if item["step_id"] == "characters_parallel"
     )
     research_step = next(
         item for item in project["steps"] if item["step_id"] == "research"
     )
-    assert profile_step["output"]["character_profile"]["name"] == "林舟"
+    assert profile_step["output"]["character_profiles"][0]["name"] == "林舟"
     assert research_step["output"]["source_catalog"][0]["source_id"] == "S1"
     assert "[S1]" in project["final_markdown"]
     assert "林舟资料.md" in project["final_markdown"]
-    assert len(project["steps"]) == 6
+    assert len(project["steps"]) == 7
     assert project["metrics"]["model_calls"] > 0
 
 
-def test_retry_reuses_completed_plan_and_research(
+def test_parallel_character_partial_failure_does_not_abort_workflow(
     isolated_runtime,
     monkeypatch,
 ):
@@ -155,21 +157,17 @@ def test_retry_reuses_completed_plan_and_research(
         approval_mode=False,
     )
 
-    with pytest.raises(RuntimeError, match="模拟人物步骤失败"):
-        runtime.run_writing_project(project_id)
-    first_counts = calls.copy()
-    assert runtime.get_writing_project(project_id)["status"] == "failed"
-
-    result = runtime.retry_writing_project(project_id)
+    result = runtime.run_writing_project(project_id)
     assert result.status == "completed_with_warnings"
-    assert calls["plan"] == first_counts["plan"]
-    assert calls["research"] == first_counts["research"]
     character_step = next(
         item
         for item in runtime.get_writing_project(project_id)["steps"]
-        if item["step_id"] == "character_1"
+        if item["step_id"] == "characters_parallel"
     )
-    assert character_step["attempt_count"] == 2
+    assert character_step["attempt_count"] == 1
+    assert character_step["output"]["branch_results"][0]["status"] == "failed"
+    assert calls["plan"] == 1
+    assert calls["research"] == 3
 
 
 def test_unknown_final_citation_is_warning(
@@ -222,13 +220,15 @@ def test_missing_sources_produces_limited_article_with_warnings(
         item for item in project["steps"] if item["step_id"] == "research"
     )
     profile_step = next(
-        item for item in project["steps"] if item["step_id"] == "character_1"
+        item
+        for item in project["steps"]
+        if item["step_id"] == "characters_parallel"
     )
     final_step = next(
         item for item in project["steps"] if item["step_id"] == "rework_2_write"
     )
     assert research_step["output"]["source_catalog"] == []
-    assert profile_step["output"]["character_profile"]["evidence_gaps"]
+    assert profile_step["output"]["character_profiles"][0]["evidence_gaps"]
     assert final_step["output"]["final_draft"]["citations"] == []
     assert project["pending_approval"]["checkpoint"] == "manual_intervention"
 
@@ -299,10 +299,12 @@ def test_edited_plan_is_used_by_downstream_character_agent(
     )
     project = runtime.get_writing_project(project_id)
     character_step = next(
-        item for item in project["steps"] if item["step_id"] == "character_1"
+        item
+        for item in project["steps"]
+        if item["step_id"] == "characters_parallel"
     )
     assert state.status == "waiting_profile_approval"
-    assert character_step["input"]["character_name"] == "顾明"
+    assert character_step["input"]["character_names"] == ["顾明"]
 
 
 def test_rejected_plan_is_regenerated_and_paused_again(

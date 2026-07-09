@@ -1,0 +1,72 @@
+[
+  {
+    "case_id": "R01",
+    "title": "单人物有完整来源",
+    "topic": "林舟如何回应社区需求",
+    "characters": ["林舟"],
+    "expected": {"completion": true, "minimum_citations": 2}
+  },
+  {
+    "case_id": "R02",
+    "title": "自动人物推断",
+    "topic": "社区数字服务负责人的关键选择",
+    "characters": [],
+    "expected": {"inferred_characters": 1}
+  },
+  {
+    "case_id": "R03",
+    "title": "重复人物去重",
+    "topic": "林舟的服务实践",
+    "characters": ["林舟", "林舟"],
+    "expected": {"unique_characters": 1}
+  },
+  {
+    "case_id": "R04",
+    "title": "人物资料不足",
+    "topic": "林舟的家庭经历",
+    "characters": ["林舟"],
+    "expected": {"must_abstain": true}
+  },
+  {
+    "case_id": "R05",
+    "title": "人工证据",
+    "topic": "林舟的课程设计",
+    "characters": ["林舟"],
+    "expected": {"user_evidence_prefix": "U"}
+  },
+  {
+    "case_id": "R06",
+    "title": "来源冲突",
+    "topic": "林舟加入社区的年份",
+    "characters": ["林舟"],
+    "expected": {"detect_conflict": true}
+  },
+  {
+    "case_id": "R07",
+    "title": "并行多人物",
+    "topic": "林舟与顾明的社区协作",
+    "characters": ["林舟", "顾明"],
+    "expected": {"parallel_branches": 2}
+  },
+  {
+    "case_id": "R08",
+    "title": "调研分支部分失败",
+    "topic": "社区服务的多项证据",
+    "characters": ["林舟"],
+    "expected": {"allow_partial": true}
+  },
+  {
+    "case_id": "R09",
+    "title": "返工上限",
+    "topic": "缺少证据的人物断言",
+    "characters": ["林舟"],
+    "expected": {"maximum_rework_rounds": 2}
+  },
+  {
+    "case_id": "R10",
+    "title": "中断恢复",
+    "topic": "跨重启审批恢复",
+    "characters": ["林舟"],
+    "expected": {"reuse_completed_steps": true}
+  }
+]

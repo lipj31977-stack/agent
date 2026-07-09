@@ -47,3 +47,24 @@ flowchart TD
 | single_agent | 一次检索与一次生成 | 无 | 成本和质量基线 |
 
 固定评测案例和项目运行指标在 Streamlit“评测”页展示。
+
+## 高级协作运行时
+
+```text
+Router
+  ├─ ParallelRunner → 调研分支 → 确定性合并
+  ├─ ParallelRunner → 人物分支 → 确定性合并
+  ├─ ToolRegistry → 权限 / 参数 / 调用上限
+  ├─ MemoryStore → 人工批准的跨项目记忆
+  ├─ Conflict Arbiter → 证据权重 / 保留争议
+  └─ BudgetTracker → 调用 / 耗时 / 并发边界
+```
+
+Agent 子图只能读写协议允许的状态字段。后台执行器通过持久化事件向 Streamlit 或
+FastAPI 客户端报告进度；相同幂等键不会重复创建任务。
+
+## 部署边界
+
+本地实践默认使用 SQLite 和进程内线程池。Docker Compose 同时提供 PostgreSQL 和
+Redis，作为后续替换状态存储与任务队列的基础设施；当前版本不宣称已经完成多节点
+分布式一致性。

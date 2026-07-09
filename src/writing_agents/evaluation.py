@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import re
+import json
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from . import project_db
@@ -29,10 +31,24 @@ EVALUATION_CASES = [
 ]
 
 _CITATION = re.compile(r"\[((?:S|U)\d+)\]")
+_REAL_CASES_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "sample_docs"
+    / "evaluation_cases.json"
+)
 
 
 def list_evaluation_cases() -> list[dict[str, str]]:
     return [asdict(item) for item in EVALUATION_CASES]
+
+
+def load_real_evaluation_cases() -> list[dict[str, Any]]:
+    if not _REAL_CASES_PATH.exists():
+        return []
+    payload = json.loads(_REAL_CASES_PATH.read_text(encoding="utf-8"))
+    if not isinstance(payload, list):
+        raise ValueError("真实评测集必须是 JSON 数组。")
+    return [item for item in payload if isinstance(item, dict)]
 
 
 def evaluate_project(project: dict[str, Any]) -> dict[str, Any]:

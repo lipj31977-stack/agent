@@ -147,3 +147,134 @@ class WorkflowState:
     warnings: list[str] = field(default_factory=list)
     error_message: str = ""
     metrics: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ParallelTask:
+    task_id: str
+    agent_id: str
+    payload: dict[str, Any]
+    order: int = 0
+    timeout_seconds: float = 120.0
+
+
+@dataclass(frozen=True)
+class BranchResult:
+    task_id: str
+    agent_id: str
+    status: Literal["completed", "failed", "cancelled", "timeout"]
+    output: Any = None
+    error_message: str = ""
+    duration_ms: int = 0
+    order: int = 0
+
+
+@dataclass(frozen=True)
+class MergePolicy:
+    allow_partial: bool = True
+    minimum_successes: int = 1
+    deterministic_order: bool = True
+
+
+@dataclass(frozen=True)
+class ToolPermission:
+    agent_id: str
+    tool_names: list[str]
+    max_calls: int = 10
+
+
+@dataclass(frozen=True)
+class ToolDefinition:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    allowed_agents: list[str]
+
+
+@dataclass(frozen=True)
+class ToolCallRecord:
+    tool_name: str
+    agent_id: str
+    status: str
+    arguments: dict[str, Any]
+    output: Any = None
+    error_message: str = ""
+    duration_ms: int = 0
+
+
+@dataclass(frozen=True)
+class RouterDecision:
+    selected_agents: list[str]
+    reason: str
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class Handoff:
+    from_agent: str
+    to_agent: str
+    reason: str
+    payload: dict[str, Any] = field(default_factory=dict)
+    hop_count: int = 0
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    namespace: str
+    ttl_seconds: int = 0
+    require_approval: bool = True
+
+
+@dataclass(frozen=True)
+class MemoryItem:
+    memory_id: str
+    namespace: str
+    kind: str
+    content: dict[str, Any]
+    status: Literal["pending", "approved", "rejected"] = "pending"
+    created_at: str = ""
+    expires_at: str = ""
+
+
+@dataclass(frozen=True)
+class Evidence:
+    evidence_id: str
+    source_type: Literal["rag", "user"]
+    text: str
+    reliability: float = 1.0
+
+
+@dataclass(frozen=True)
+class Claim:
+    claim_id: str
+    subject: str
+    predicate: str
+    value: str
+    evidence_ids: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ConflictSet:
+    conflict_id: str
+    subject: str
+    predicate: str
+    claims: list[Claim]
+    resolution: str = ""
+    status: Literal["open", "resolved", "disputed"] = "open"
+
+
+@dataclass(frozen=True)
+class ExecutionBudget:
+    max_model_calls: int = 30
+    max_duration_ms: int = 600_000
+    max_parallelism: int = 4
+    max_tool_calls: int = 30
+
+
+@dataclass(frozen=True)
+class WorkflowEvent:
+    event_id: str
+    project_id: str
+    event_type: str
+    payload: dict[str, Any]
+    created_at: str

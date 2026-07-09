@@ -25,6 +25,7 @@ from src.writing_agents import (
     retry_writing_project,
 )
 from src.writing_agents.evaluation import (
+    load_real_evaluation_cases,
     list_evaluation_cases,
     portfolio_metrics,
     run_contract_evaluation,
@@ -481,6 +482,26 @@ def _render_writing_project_detail(project_id: str) -> None:
             with st.expander(label):
                 if step["result_markdown"]:
                     st.markdown(step["result_markdown"])
+                    branch_results = step.get("output", {}).get(
+                        "branch_results",
+                        [],
+                    )
+                    if branch_results:
+                        st.markdown("**并行分支**")
+                        st.dataframe(
+                            [
+                                {
+                                    "任务": item["task_id"],
+                                    "Agent": item["agent_id"],
+                                    "状态": item["status"],
+                                    "耗时(ms)": item["duration_ms"],
+                                    "错误": item["error_message"],
+                                }
+                                for item in branch_results
+                            ],
+                            hide_index=True,
+                            width="stretch",
+                        )
                     if step.get("route_reason"):
                         st.caption(f"返工原因：{step['route_reason']}")
                     if step.get("diff_text"):
@@ -663,6 +684,9 @@ def render_evaluation_tab() -> None:
     cases = list_evaluation_cases()
     st.markdown("### 固定评测案例")
     st.dataframe(cases, hide_index=True, width="stretch")
+    real_cases = load_real_evaluation_cases()
+    with st.expander(f"查看真实评测输入（{len(real_cases)} 个）"):
+        st.dataframe(real_cases, hide_index=True, width="stretch")
     if st.button("运行离线契约评测", type="primary", width="stretch"):
         result = run_contract_evaluation()
         st.success(

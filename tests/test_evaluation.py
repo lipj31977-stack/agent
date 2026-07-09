@@ -3,6 +3,7 @@ from __future__ import annotations
 from src import metadata_db
 from src.writing_agents import project_db
 from src.writing_agents.evaluation import (
+    load_real_evaluation_cases,
     list_evaluation_cases,
     portfolio_metrics,
     run_contract_evaluation,
@@ -17,6 +18,7 @@ def test_fixed_evaluation_suite_and_metrics(tmp_path, monkeypatch):
     )
     cases = list_evaluation_cases()
     assert len(cases) == 10
+    assert len(load_real_evaluation_cases()) == 10
     assert {item["case_id"] for item in cases} == {
         f"E{index:02d}" for index in range(1, 11)
     }
