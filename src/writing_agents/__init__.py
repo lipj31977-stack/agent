@@ -40,6 +40,13 @@ from .schemas import (
     WorkflowStep,
     WritingPlan,
 )
+from .real_case_evaluation import evaluate_real_case_project, run_llm_judge
+from .real_case_runner import (
+    create_real_case_run,
+    ingest_real_case,
+    run_real_case,
+    stage_gate,
+)
 from .workflow import build_workflow_blueprint, format_workflow_blueprint_markdown
 
 __all__ = [
@@ -83,4 +90,10 @@ __all__ = [
     "retry_writing_project",
     "resume_writing_project",
     "run_writing_project",
+    "create_real_case_run",
+    "evaluate_real_case_project",
+    "ingest_real_case",
+    "run_llm_judge",
+    "run_real_case",
+    "stage_gate",
 ]

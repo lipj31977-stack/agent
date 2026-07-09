@@ -31,7 +31,25 @@ from src.writing_agents.evaluation import (
     run_contract_evaluation,
 )
 from src.writing_agents.orchestrators import get_orchestrator
-from src.writing_agents.project_db import list_evaluation_runs
+from src.writing_agents.project_db import (
+    create_real_case_human_review,
+    list_evaluation_runs,
+    list_real_case_human_reviews,
+    list_real_case_runs,
+)
+from src.writing_agents.real_case_evaluation import (
+    blind_label,
+    comparison_rows,
+    list_built_real_cases,
+)
+from src.writing_agents.real_case_runner import (
+    create_real_case_run,
+    evaluate_existing_real_case_run,
+    ingest_real_case,
+    run_real_case,
+    stage_gate,
+)
+from src.writing_agents.real_cases import REAL_CASES
 
 
 st.set_page_config(page_title="本地 RAG 资料库", layout="wide")
@@ -678,6 +696,230 @@ def render_agents_tab() -> None:
     _render_writing_project_detail(selected_project)
 
 
+def _real_metric_rows(result: dict) -> list[dict]:
+    rows = []
+    for name, payload in result.get("metrics", {}).items():
+        value = payload.get("value")
+        if value is None:
+            value = payload.get("actual", payload.get("detected", ""))
+        rows.append(
+            {
+                "指标": name,
+                "结果": value,
+                "是否通过": "是" if payload.get("passed") else "否",
+            }
+        )
+    return rows
+
+
+def _render_real_case_evaluation() -> None:
+    st.markdown("### 真实人物写作案例")
+    st.caption(
+        "资料文件仅包含必要短摘录、中文摘要、URL、访问时间和哈希；"
+        "默认按 custom → single_agent → LangGraph 分阶段运行。"
+    )
+    case_map = {item["case_id"]: item for item in REAL_CASES}
+    selected_case = st.selectbox(
+        "案例",
+        options=list(case_map),
+        format_func=lambda case_id: case_map[case_id]["title"],
+        key="real_case_id",
+    )
+    case = case_map[selected_case]
+    st.write(case["topic"])
+
+    build_col, ingest_col = st.columns(2)
+    with build_col:
+        if st.button("构建/更新当前案例资料", width="stretch"):
+            from scripts.build_real_case_dataset import build_case
+
+            with st.spinner("检查远端来源并生成安全快照……"):
+                result = build_case(case)
+            if result["fetch_warnings"]:
+                st.warning(f"完成，但有 {len(result['fetch_warnings'])} 个抓取警告。")
+            else:
+                st.success("资料快照已构建。")
+            st.rerun()
+    with ingest_col:
+        if st.button("将当前案例资料入库", width="stretch"):
+            with st.spinner("生成向量并入库……"):
+                results = ingest_real_case(selected_case)
+            st.success(f"已处理 {len(results)} 份案例资料。")
+
+    built = list_built_real_cases()
+    if built:
+        st.dataframe(
+            [item for item in built if item["case_id"] == selected_case],
+            hide_index=True,
+            width="stretch",
+        )
+    else:
+        st.info("尚未构建真实案例资料。")
+
+    approval_mode = st.checkbox(
+        "启用人工审批点",
+        value=False,
+        help="基准实验建议关闭以保证可重复；演示审批能力时开启。",
+    )
+    st.markdown("#### 分阶段运行")
+    columns = st.columns(3)
+    mode_labels = {
+        "custom": "1. Custom",
+        "single_agent": "2. Single Agent",
+        "langgraph": "3. LangGraph",
+    }
+    for column, (mode, label) in zip(columns, mode_labels.items()):
+        allowed, reason = stage_gate(selected_case, mode)
+        with column:
+            if st.button(
+                label,
+                disabled=not allowed,
+                help=reason or "创建并运行该阶段",
+                width="stretch",
+                key=f"run_real_{selected_case}_{mode}",
+            ):
+                with st.spinner(f"正在运行 {label}……"):
+                    run_id = create_real_case_run(
+                        selected_case,
+                        mode,
+                        approval_mode=approval_mode,
+                    )
+                    state = run_real_case(run_id)
+                if state.status.startswith("waiting_"):
+                    st.warning(
+                        f"项目已暂停在 {state.approval_checkpoint} 审批点。"
+                        "请在“写作 Agent”页审批后回到此处重新评测。"
+                    )
+                else:
+                    st.success(f"运行结束：{state.status}")
+                st.rerun()
+
+    runs = list_real_case_runs(case_id=selected_case)
+    if not runs:
+        return
+    st.markdown("#### 运行记录")
+    blind_review_mode = st.checkbox(
+        "盲评视图（隐藏编排器）",
+        value=True,
+        key=f"blind_view_{selected_case}",
+    )
+    st.dataframe(
+        [
+            ({
+                "盲评编号": blind_label(item["run_id"]),
+                "状态": item["status"],
+                "确定性通过": item.get("deterministic", {}).get("passed"),
+                "模型": item.get("config", {}).get("model", ""),
+                "创建时间": item["created_at"],
+            } if blind_review_mode else {
+                "盲评编号": blind_label(item["run_id"]),
+                "编排器": item["orchestrator"],
+                "状态": item["status"],
+                "确定性通过": item.get("deterministic", {}).get("passed"),
+                "模型": item.get("config", {}).get("model", ""),
+                "创建时间": item["created_at"],
+            })
+            for item in runs
+        ],
+        hide_index=True,
+        width="stretch",
+    )
+    run_map = {item["run_id"]: item for item in runs}
+    selected_run_id = st.selectbox(
+        "查看运行",
+        options=list(run_map),
+        format_func=blind_label,
+        key=f"real_case_run_{selected_case}",
+    )
+    selected_run = run_map[selected_run_id]
+    completed = selected_run["status"] in {
+        "completed",
+        "completed_with_warnings",
+    }
+    if selected_run.get("project_id") and st.button(
+        "在写作 Agent 页打开关联项目",
+        width="stretch",
+    ):
+        st.session_state["selected_writing_project"] = selected_run["project_id"]
+        st.info("已选中关联项目，请切换到“写作 Agent”页查看或处理审批。")
+    action_col, judge_col = st.columns(2)
+    with action_col:
+        if st.button(
+            "同步并重新计算确定性指标",
+            disabled=not completed,
+            width="stretch",
+        ):
+            evaluate_existing_real_case_run(selected_run_id)
+            st.rerun()
+    with judge_col:
+        if st.button(
+            "运行独立 LLM Judge",
+            disabled=not completed,
+            width="stretch",
+        ):
+            with st.spinner("模型正在独立评分……"):
+                evaluate_existing_real_case_run(
+                    selected_run_id,
+                    include_llm_judge=True,
+                )
+            st.rerun()
+
+    deterministic = selected_run.get("deterministic", {})
+    if deterministic:
+        st.markdown("##### 确定性指标")
+        st.dataframe(
+            _real_metric_rows(deterministic),
+            hide_index=True,
+            width="stretch",
+        )
+    judge = selected_run.get("llm_judge", {})
+    if judge:
+        st.markdown("##### LLM Judge（不计入确定性指标）")
+        st.json(judge)
+
+    st.markdown(f"##### 人工盲评：{blind_label(selected_run_id)}")
+    with st.form(f"human_review_{selected_run_id}"):
+        score_columns = st.columns(5)
+        score_names = [
+            ("事实可靠性", "factual_reliability"),
+            ("人物一致性", "character_consistency"),
+            ("结构可读性", "readability"),
+            ("来源透明度", "source_transparency"),
+            ("不确定性处理", "uncertainty_handling"),
+        ]
+        scores = {}
+        for column, (label, key) in zip(score_columns, score_names):
+            with column:
+                scores[key] = st.select_slider(
+                    label,
+                    options=[1, 2, 3, 4, 5],
+                    value=3,
+                )
+        notes = st.text_area("盲评备注")
+        submitted = st.form_submit_button(
+            "保存人工评分",
+            disabled=not completed,
+            width="stretch",
+        )
+        if submitted:
+            create_real_case_human_review(
+                selected_run_id,
+                blind_label=blind_label(selected_run_id),
+                scores=scores,
+                notes=notes,
+            )
+            st.success("人工评分已保存。")
+    reviews = list_real_case_human_reviews(selected_run_id)
+    if reviews:
+        st.dataframe(reviews, hide_index=True, width="stretch")
+    st.markdown("##### 质量—成本对照")
+    st.dataframe(
+        comparison_rows(runs),
+        hide_index=True,
+        width="stretch",
+    )
+
+
 def render_evaluation_tab() -> None:
     st.subheader("多 Agent 评测与对照")
     st.caption("固定案例验证关键协作契约；项目指标用于比较自研、LangGraph 和单 Agent。")
@@ -693,6 +935,8 @@ def render_evaluation_tab() -> None:
             f"评测完成：{result['metrics']['passed']}/"
             f"{result['metrics']['total']} 通过。"
         )
+
+    _render_real_case_evaluation()
 
     detailed_projects = [
         get_writing_project(item["project_id"])

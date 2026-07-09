@@ -1,0 +1,23 @@
+{
+  "case_id": "nasa_hidden_figures",
+  "title": "NASA 女性计算团队",
+  "topic": "凯瑟琳·约翰逊、多萝西·沃恩和玛丽·杰克逊如何以不同路径改变 NASA？",
+  "characters": [
+    "Katherine Johnson",
+    "Dorothy Vaughan",
+    "Mary Jackson"
+  ],
+  "article_type": "人物分析",
+  "target_word_count": 1000,
+  "refresh_policy": "stable",
+  "capabilities": [
+    "multi_character_parallelism",
+    "timeline_consistency",
+    "character_isolation"
+  ],
+  "source_ids": [
+    "NASA-KJ",
+    "NASA-DV",
+    "NASA-MJ"
+  ]
+}

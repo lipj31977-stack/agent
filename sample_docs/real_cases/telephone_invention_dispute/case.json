@@ -1,0 +1,23 @@
+{
+  "case_id": "telephone_invention_dispute",
+  "title": "电话发明归属争议",
+  "topic": "谁发明了电话？贝尔、格雷和其他早期发明者之间的证据与争议",
+  "characters": [
+    "Alexander Graham Bell",
+    "Elisha Gray",
+    "Johann Philipp Reis"
+  ],
+  "article_type": "人物分析",
+  "target_word_count": 1000,
+  "refresh_policy": "stable",
+  "capabilities": [
+    "conflict_detection",
+    "evidence_arbitration",
+    "dispute_preservation"
+  ],
+  "source_ids": [
+    "LOC-TELEPHONE",
+    "LOC-BELL-GRAY-1877",
+    "LOC-BELL-1901"
+  ]
+}

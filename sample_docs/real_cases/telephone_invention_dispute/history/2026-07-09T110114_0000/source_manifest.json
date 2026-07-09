@@ -1,0 +1,49 @@
+{
+  "case_id": "telephone_invention_dispute",
+  "snapshot_created_at": "2026-07-09T10:31:21+00:00",
+  "changed": true,
+  "sources": [
+    {
+      "source_id": "LOC-TELEPHONE",
+      "title": "Who is credited with inventing the telephone?",
+      "publisher": "Library of Congress",
+      "url": "https://www.loc.gov/everyday-mysteries/item/who-is-credited-with-inventing-the-telephone/",
+      "published": "2021",
+      "accessed_at": "2026-07-09T10:31:21+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "f4e60b99c65f8a432ae80bf6cf316d6bb0a3ef19ec8684635f3e8d4e9b242a3b",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "美国国会图书馆页面作研究摘录；保存短摘录和链接。"
+    },
+    {
+      "source_id": "LOC-BELL-GRAY-1877",
+      "title": "Letter from Alexander Graham Bell to Elisha Gray, January 11, 1877",
+      "publisher": "Library of Congress",
+      "url": "https://tile.loc.gov/storage-services/service/mss/magbell/123/12300201/12300201.pdf",
+      "published": "1877-01-11",
+      "accessed_at": "2026-07-09T10:31:21+00:00",
+      "content_type": "application/pdf",
+      "content_sha256": "2f8428e85a11fdb3b7f847c755188a52e3357cb2891cda8a928606647603edc6",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "Library of Congress数字档案；仅保存短说明、摘要、链接与内容哈希。"
+    },
+    {
+      "source_id": "LOC-BELL-1901",
+      "title": "Letter from Alexander Graham Bell to Mabel Hubbard Bell, March 12, 1901",
+      "publisher": "Library of Congress",
+      "url": "https://tile.loc.gov/storage-services/service/mss/magbell/041/04100410/04100410.pdf",
+      "published": "1901-03-12",
+      "accessed_at": "2026-07-09T10:31:21+00:00",
+      "content_type": "application/pdf",
+      "content_sha256": "ddcbb6afdf2031d7eff13aa294c44791aab384c01427155124b514f1cf110205",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "Library of Congress数字档案；仅保存短说明、摘要、链接与内容哈希。"
+    }
+  ]
+}

@@ -1,0 +1,52 @@
+{
+  "case_id": "tu_youyou_artemisinin",
+  "snapshot_created_at": "2026-07-09T11:01:08+00:00",
+  "changed": true,
+  "sources": [
+    {
+      "source_id": "NOBEL-TY-BIO",
+      "title": "Tu Youyou – Biographical",
+      "publisher": "NobelPrize.org",
+      "url": "https://www.nobelprize.org/prizes/medicine/2015/tu/biographical/",
+      "published": "2015",
+      "accessed_at": "2026-07-09T11:01:08+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "db65908fd532ca93d622f7efbfc2374c73d978e789829d8dcace392e34a55912",
+      "curated_sha256": "c21ccfe5551c13bedcfccb86921cad33ecdf44cb712ccb91b4c66eac124bd512",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "诺贝尔基金会保留版权；仅保存短摘录、事实摘要和来源链接。"
+    },
+    {
+      "source_id": "NOBEL-TY-LECTURE",
+      "title": "Tu Youyou – Nobel Lecture",
+      "publisher": "NobelPrize.org",
+      "url": "https://www.nobelprize.org/prizes/medicine/2015/tu/lecture/",
+      "published": "2015-12-07",
+      "accessed_at": "2026-07-09T11:01:08+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "59fb9485e1fe1910a04bb5aeba6c63b48ac7535f5ff546359682d04f43a4980d",
+      "curated_sha256": "e07c5c44d2a45e1cf821f141ce180ac250a4e2488d19cfeb68aa4127911b7e50",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "仅保存标题级短摘录、中文摘要和链接。"
+    },
+    {
+      "source_id": "PMC-ARTEMISININ",
+      "title": "Artemisinin: Discovery from the Chinese Herbal Garden",
+      "publisher": "NIH PubMed Central / Cell",
+      "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC3414217/",
+      "published": "2011-09-16",
+      "accessed_at": "2026-07-09T11:01:08+00:00",
+      "content_type": "text/html; charset=utf-8",
+      "content_sha256": "03c517d95de47711add29b76115477077ee3bfddf3e65c787873c21a05a6d26f",
+      "curated_sha256": "cf17bc9fdb014bc260318c18f7c36d0ddb368d7e16b7abaa92e4170aea666e44",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "PMC可访问不等于公有领域；仅保存短摘录、摘要和链接。"
+    }
+  ]
+}

@@ -432,6 +432,13 @@ def test_single_agent_baseline_uses_one_model_call(
         },
     )
     from src.writing_agents.single_agent import run_single_agent_project
+    from src.writing_agents import single_agent
+
+    monkeypatch.setattr(
+        single_agent,
+        "retrieve_context",
+        runtime.retrieve_context,
+    )
 
     project_id = runtime.create_writing_project(
         ArticleRequest(topic="林舟的故事", word_count=1000),

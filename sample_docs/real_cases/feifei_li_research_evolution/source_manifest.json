@@ -1,0 +1,67 @@
+{
+  "case_id": "feifei_li_research_evolution",
+  "snapshot_created_at": "2026-07-09T11:01:19+00:00",
+  "changed": true,
+  "sources": [
+    {
+      "source_id": "STANFORD-PROFILE-FFL",
+      "title": "Fei-Fei Li's Profile",
+      "publisher": "Stanford University",
+      "url": "https://profiles.stanford.edu/fei-fei-li",
+      "published": "",
+      "accessed_at": "2026-07-09T11:01:19+00:00",
+      "content_type": "text/html;charset=utf-8",
+      "content_sha256": "e81bfdf5183666c9bb14a41fc561ae49ebc276545607de105036fe4affc34e72",
+      "curated_sha256": "e134fe2208c9db51832ea0d25df0a5b4579e3543b1cd3d9a508afb460a0d7e73",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "Stanford保留版权；仅保存短摘录、摘要、链接与访问时间。"
+    },
+    {
+      "source_id": "STANFORD-HAI-IMAGENET",
+      "title": "Fei-Fei Li on Human-Centered AI",
+      "publisher": "Stanford HAI",
+      "url": "https://hai.stanford.edu/news/fei-fei-li-and-microsoft-cto-kevin-scott-behind-tech-podcast-human-centered-ai",
+      "published": "2019-06-30",
+      "accessed_at": "2026-07-09T11:01:19+00:00",
+      "content_type": "text/html; charset=utf-8",
+      "content_sha256": "f28c57b5edef1a4447bc1ae67931185f10e3006f239ac6ca7b8acd7e274a7028",
+      "curated_sha256": "8c106aa48aecbb6cf70216cfbe764ca43b93360d8a2723cf3c75c3bc441efb16",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "Stanford保留版权；仅保存短摘录、摘要和链接。"
+    },
+    {
+      "source_id": "IMAGENET-2009",
+      "title": "ImageNet: A Large-Scale Hierarchical Image Database",
+      "publisher": "Stanford / IEEE CVPR",
+      "url": "https://imagenet.stanford.edu/static_files/papers/ImageNet_VSS2009.pdf",
+      "published": "2009",
+      "accessed_at": "2026-07-09T11:01:19+00:00",
+      "content_type": "application/pdf",
+      "content_sha256": "b7c070afde1baa81dd81cbf3c1b265ae5a52b0026aa3134819b2f75d108b7659",
+      "curated_sha256": "f7425f00e05a79c1f3c2f458e71b65d82845af88fbcffba4b5da0f67642693a7",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "论文版权归作者或出版方；仅保存短摘录、摘要和链接。"
+    },
+    {
+      "source_id": "WORLDLABS-ABOUT",
+      "title": "World Labs About",
+      "publisher": "World Labs",
+      "url": "https://www.worldlabs.ai/about",
+      "published": "",
+      "accessed_at": "2026-07-09T11:01:19+00:00",
+      "content_type": "text/html; charset=utf-8",
+      "content_sha256": "f27cdf3796db6d7801e2d19e34dcdd98c161e83fc7bf45e9288d70a9a750a3fd",
+      "curated_sha256": "d45c0091b0c43a9f602e8fad93017a7db9fb795223c41bb19d1d0937e52b7ab2",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "World Labs保留版权；仅保存短摘录、摘要、链接和访问时间。"
+    }
+  ]
+}

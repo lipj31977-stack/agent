@@ -1,0 +1,52 @@
+{
+  "case_id": "telephone_invention_dispute",
+  "snapshot_created_at": "2026-07-09T11:01:14+00:00",
+  "changed": true,
+  "sources": [
+    {
+      "source_id": "LOC-TELEPHONE",
+      "title": "Who is credited with inventing the telephone?",
+      "publisher": "Library of Congress",
+      "url": "https://www.loc.gov/everyday-mysteries/item/who-is-credited-with-inventing-the-telephone/",
+      "published": "2021",
+      "accessed_at": "2026-07-09T11:01:14+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "f4e60b99c65f8a432ae80bf6cf316d6bb0a3ef19ec8684635f3e8d4e9b242a3b",
+      "curated_sha256": "1ac0d46977225908733bb01cc156f563aca3339fc6bdbd94288479750b218c65",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "美国国会图书馆页面作研究摘录；保存短摘录和链接。"
+    },
+    {
+      "source_id": "LOC-BELL-GRAY-1877",
+      "title": "Letter from Alexander Graham Bell to Elisha Gray, January 11, 1877",
+      "publisher": "Library of Congress",
+      "url": "https://tile.loc.gov/storage-services/service/mss/magbell/123/12300201/12300201.pdf",
+      "published": "1877-01-11",
+      "accessed_at": "2026-07-09T11:01:14+00:00",
+      "content_type": "application/pdf",
+      "content_sha256": "2f8428e85a11fdb3b7f847c755188a52e3357cb2891cda8a928606647603edc6",
+      "curated_sha256": "a32fb8a01e6f3dc698968b1b189fc147503ccea51e9b70ef1dc26b75cfa2d68c",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "Library of Congress数字档案；仅保存短说明、摘要、链接与内容哈希。"
+    },
+    {
+      "source_id": "LOC-BELL-1901",
+      "title": "Letter from Alexander Graham Bell to Mabel Hubbard Bell, March 12, 1901",
+      "publisher": "Library of Congress",
+      "url": "https://tile.loc.gov/storage-services/service/mss/magbell/041/04100410/04100410.pdf",
+      "published": "1901-03-12",
+      "accessed_at": "2026-07-09T11:01:14+00:00",
+      "content_type": "application/pdf",
+      "content_sha256": "ddcbb6afdf2031d7eff13aa294c44791aab384c01427155124b514f1cf110205",
+      "curated_sha256": "c7aded41c282bf9051f2ee157b918e5794b1210533ec85d2a1bd705475992ad3",
+      "fetch_status": "fetched",
+      "hash_basis": "remote_content",
+      "fetch_error": "",
+      "usage_note": "Library of Congress数字档案；仅保存短说明、摘要、链接与内容哈希。"
+    }
+  ]
+}

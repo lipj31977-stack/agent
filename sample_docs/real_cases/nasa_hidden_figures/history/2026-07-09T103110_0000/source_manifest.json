@@ -1,0 +1,40 @@
+{
+  "case_id": "nasa_hidden_figures",
+  "snapshot_created_at": "2026-07-09T10:29:36+00:00",
+  "changed": true,
+  "sources": [
+    {
+      "source_id": "NASA-KJ",
+      "title": "Katherine Johnson Biography",
+      "publisher": "NASA",
+      "url": "https://www.nasa.gov/centers-and-facilities/langley/katherine-johnson-biography/",
+      "published": "2016-11-22",
+      "accessed_at": "2026-07-09T10:29:36+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "a7e18df9d95cb8a2ee270d5e574ca0a7e490845072204ea5d5b25e5771047c10",
+      "usage_note": "NASA网页文字作研究摘录；NASA标识及图片不在数据集中保存。"
+    },
+    {
+      "source_id": "NASA-DV",
+      "title": "Dorothy Vaughan",
+      "publisher": "NASA",
+      "url": "https://www.nasa.gov/people/dorothy-vaughan/",
+      "published": "2016-11",
+      "accessed_at": "2026-07-09T10:29:36+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "4cf460d88f324950fdd7f70d60e296b3026994aa75aa920ef82d037a9cd693bf",
+      "usage_note": "NASA网页文字作研究摘录；NASA标识及图片不在数据集中保存。"
+    },
+    {
+      "source_id": "NASA-MJ",
+      "title": "Mary W. Jackson",
+      "publisher": "NASA",
+      "url": "https://www.nasa.gov/history/mary-w-jackson/",
+      "published": "2017-05-25",
+      "accessed_at": "2026-07-09T10:29:36+00:00",
+      "content_type": "text/html; charset=UTF-8",
+      "content_sha256": "869adb96ced62280b81a9ef233b2a25973fbb54ab52c746b54affd0fc9a70606",
+      "usage_note": "NASA网页文字作研究摘录；NASA标识及图片不在数据集中保存。"
+    }
+  ]
+}

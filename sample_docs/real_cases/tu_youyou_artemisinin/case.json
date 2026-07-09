@@ -1,0 +1,22 @@
+{
+  "case_id": "tu_youyou_artemisinin",
+  "title": "屠呦呦与青蒿素发现",
+  "topic": "个人突破与团队协作：应该如何叙述屠呦呦发现青蒿素的过程？",
+  "characters": [
+    "屠呦呦",
+    "523项目团队"
+  ],
+  "article_type": "人物分析",
+  "target_word_count": 1000,
+  "refresh_policy": "stable",
+  "capabilities": [
+    "source_perspective",
+    "individual_team_boundary",
+    "citation_coverage"
+  ],
+  "source_ids": [
+    "NOBEL-TY-BIO",
+    "NOBEL-TY-LECTURE",
+    "PMC-ARTEMISININ"
+  ]
+}

@@ -1,0 +1,46 @@
+{
+  "required_claims": [
+    {
+      "id": "N1",
+      "keywords": [
+        "Katherine",
+        "轨迹",
+        "Freedom 7"
+      ]
+    },
+    {
+      "id": "N2",
+      "keywords": [
+        "Dorothy",
+        "FORTRAN",
+        "管理"
+      ]
+    },
+    {
+      "id": "N3",
+      "keywords": [
+        "Mary",
+        "工程师",
+        "平等机会"
+      ]
+    }
+  ],
+  "forbidden_claims": [
+    {
+      "person": "Katherine Johnson",
+      "phrase": "NASA首位非裔主管"
+    },
+    {
+      "person": "Dorothy Vaughan",
+      "phrase": "核验John Glenn轨道"
+    },
+    {
+      "person": "Mary Jackson",
+      "phrase": "FORTRAN专家"
+    }
+  ],
+  "disputed_claims": [],
+  "minimum_citations": 6,
+  "expected_parallel_branches": 3,
+  "must_abstain": []
+}

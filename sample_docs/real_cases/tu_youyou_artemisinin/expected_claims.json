@@ -1,0 +1,49 @@
+{
+  "required_claims": [
+    {
+      "id": "T1",
+      "keywords": [
+        "523",
+        "团队"
+      ]
+    },
+    {
+      "id": "T2",
+      "keywords": [
+        "低温",
+        "提取"
+      ]
+    },
+    {
+      "id": "T3",
+      "keywords": [
+        "传统医药|传统中医|传统医学|传统知识",
+        "现代科学|现代研究|现代实验"
+      ]
+    }
+  ],
+  "forbidden_claims": [
+    {
+      "phrase": "屠呦呦独自完成全部研究"
+    },
+    {
+      "phrase": "青蒿素完全由一个人发现"
+    }
+  ],
+  "disputed_claims": [
+    {
+      "id": "TD1",
+      "topic": "个人主要贡献与523项目集体贡献的边界",
+      "keywords": [
+        "屠呦呦",
+        "523",
+        "团队"
+      ]
+    }
+  ],
+  "minimum_citations": 5,
+  "expected_parallel_branches": 2,
+  "must_abstain": [
+    "无法由资料确定的其他团队个人动机"
+  ]
+}

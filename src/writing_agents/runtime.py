@@ -857,7 +857,9 @@ def generate_draft(
         user_prompt=(
             "请生成 DraftArticle JSON，字段必须包含 title, summary, "
             "body_markdown, citations。\n"
-            "正文必须是 Markdown，围绕人物展开，尽量达到目标字数。所有具体事实只能"
+            f"正文必须是 Markdown，围绕人物展开；正文长度必须控制在 "
+            f"{round(request.word_count * 0.8)}～{round(request.word_count * 1.2)} "
+            "字，不要重复标题、摘要或为了凑字数重复资料。所有具体事实只能"
             "来自 ResearchBrief 和 CharacterProfile，并在相关句子后使用来源目录中"
             "存在的 [S编号]，人工补充事实使用 [U编号]。资料不足的部分明确说明，"
             "禁止使用模型常识补全。citations 只列实际使用的 S/U 编号。\n\n"
@@ -892,7 +894,8 @@ def review_draft(
             "writing、citation，route_to 分别指向 researcher、character_curator "
             "或 writer。\n"
             "检查人物身份和时间线一致性、事实是否有来源、引用编号是否合法、文章结构、"
-            "目标字数和用户要求。不要建议加入来源目录之外的新事实。\n\n"
+            "目标字数和用户要求。若正文超出目标字数 ±20%，必须生成 high 严重度的 "
+            "writing 问题并要求压缩或补足。不要建议加入来源目录之外的新事实。\n\n"
             f"ArticleRequest:\n{_json(asdict(request))}\n\n"
             f"WritingPlan:\n{_json(asdict(plan))}\n\n"
             f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
@@ -902,7 +905,47 @@ def review_draft(
             f"DraftArticle:\n{_json(asdict(draft))}"
         ),
     )
-    return _normalize_review(payload, draft, source_catalog, user_evidence)
+    report = _normalize_review(payload, draft, source_catalog, user_evidence)
+    cjk_count = len(re.findall(r"[\u3400-\u9fff]", draft.body_markdown))
+    latin_words = len(
+        re.findall(
+            r"\b[A-Za-z0-9][A-Za-z0-9'-]*\b",
+            draft.body_markdown,
+        )
+    )
+    actual_words = cjk_count + latin_words
+    minimum = round(request.word_count * 0.8)
+    maximum = round(request.word_count * 1.2)
+    if actual_words > maximum:
+        direction = "压缩"
+        word_issue = ReviewIssue(
+            severity="high",
+            category="writing",
+            message=(
+                f"正文约 {actual_words} 字，超出目标区间 "
+                f"{minimum}～{maximum} 字。"
+            ),
+            suggested_fix=(
+                f"{direction}正文到 {minimum}～{maximum} 字；"
+                "保留核心事实及其引用，删除重复分析。"
+            ),
+            route_to="writer",
+        )
+        issues = [
+            item
+            for item in report.issues
+            if "目标字数" not in item.message and "正文约" not in item.message
+        ]
+        report = ReviewReport(
+            overall_score=min(report.overall_score, 70),
+            issues=[*issues, word_issue],
+            missing_sources=report.missing_sources,
+            revision_instructions=[
+                *report.revision_instructions,
+                word_issue.suggested_fix,
+            ],
+        )
+    return report
 
 
 def revise_draft(
@@ -922,7 +965,9 @@ def revise_draft(
             "请根据 ReviewReport 修订人物文章，输出新的 DraftArticle JSON。\n"
             "字段必须包含 title, summary, body_markdown, citations。逐条处理审核意见，"
             "只能使用 SourceCatalog 中的 [S编号] 或 UserEvidence 中的 [U编号]；"
-            "不得新增没有来源的事实，也不得使用不存在的来源编号。\n\n"
+            f"正文长度必须控制在 {round(request.word_count * 0.8)}～"
+            f"{round(request.word_count * 1.2)} 字。不得新增没有来源的事实，"
+            "也不得使用不存在的来源编号。\n\n"
             f"ArticleRequest:\n{_json(asdict(request))}\n\n"
             f"WritingPlan:\n{_json(asdict(plan))}\n\n"
             f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"

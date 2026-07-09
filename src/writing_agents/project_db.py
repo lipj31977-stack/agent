@@ -157,6 +157,44 @@ def init_writing_db() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS real_case_runs (
+                run_id TEXT PRIMARY KEY,
+                case_id TEXT NOT NULL,
+                project_id TEXT NOT NULL DEFAULT '',
+                orchestrator TEXT NOT NULL,
+                stage INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                config_json TEXT NOT NULL DEFAULT '{}',
+                source_snapshot_json TEXT NOT NULL DEFAULT '{}',
+                deterministic_json TEXT NOT NULL DEFAULT '{}',
+                llm_judge_json TEXT NOT NULL DEFAULT '{}',
+                result_json TEXT NOT NULL DEFAULT '{}',
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS real_case_human_reviews (
+                review_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                blind_label TEXT NOT NULL,
+                factual_reliability INTEGER NOT NULL,
+                character_consistency INTEGER NOT NULL,
+                readability INTEGER NOT NULL,
+                source_transparency INTEGER NOT NULL,
+                uncertainty_handling INTEGER NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (run_id) REFERENCES real_case_runs(run_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
 
         # Upgrade databases created by v0.1 without losing local projects.
         project_columns = {
@@ -175,6 +213,12 @@ def init_writing_db() -> None:
         }
         for name, declaration in step_columns.items():
             _ensure_column(connection, "writing_steps", name, declaration)
+        _ensure_column(
+            connection,
+            "real_case_runs",
+            "result_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )
 
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_writing_projects_updated "
@@ -187,6 +231,14 @@ def init_writing_db() -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_writing_approvals_project "
             "ON writing_approvals(project_id, sequence)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_real_case_runs_case_stage "
+            "ON real_case_runs(case_id, stage, created_at DESC)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_real_case_reviews_run "
+            "ON real_case_human_reviews(run_id, created_at DESC)"
         )
 
 
@@ -748,3 +800,175 @@ def list_evaluation_runs() -> list[dict[str, Any]]:
         item["metrics"] = _json_load(item.pop("metrics_json", ""), {})
         result.append(item)
     return result
+
+
+def create_real_case_run(
+    *,
+    case_id: str,
+    orchestrator: str,
+    stage: int,
+    config: dict[str, Any],
+    source_snapshot: dict[str, Any],
+) -> str:
+    init_writing_db()
+    run_id = uuid.uuid4().hex
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO real_case_runs (
+                run_id, case_id, orchestrator, stage, status, config_json,
+                source_snapshot_json, created_at
+            )
+            VALUES (?, ?, ?, ?, 'created', ?, ?, ?)
+            """,
+            (
+                run_id,
+                case_id,
+                orchestrator,
+                stage,
+                _json_dump(config),
+                _json_dump(source_snapshot),
+                utc_now_iso(),
+            ),
+        )
+    return run_id
+
+
+def update_real_case_run(
+    run_id: str,
+    *,
+    status: str,
+    project_id: str | None = None,
+    deterministic: dict[str, Any] | None = None,
+    llm_judge: dict[str, Any] | None = None,
+    result: dict[str, Any] | None = None,
+    error_message: str = "",
+) -> None:
+    assignments = ["status = ?", "error_message = ?"]
+    values: list[Any] = [status, error_message]
+    if project_id is not None:
+        assignments.append("project_id = ?")
+        values.append(project_id)
+    if deterministic is not None:
+        assignments.append("deterministic_json = ?")
+        values.append(_json_dump(deterministic))
+    if llm_judge is not None:
+        assignments.append("llm_judge_json = ?")
+        values.append(_json_dump(llm_judge))
+    if result is not None:
+        assignments.append("result_json = ?")
+        values.append(_json_dump(result))
+    if status in {"completed", "completed_with_warnings", "failed"}:
+        assignments.append("completed_at = ?")
+        values.append(utc_now_iso())
+    values.append(run_id)
+    with get_connection() as connection:
+        cursor = connection.execute(
+            f"UPDATE real_case_runs SET {', '.join(assignments)} "
+            "WHERE run_id = ?",
+            values,
+        )
+    if cursor.rowcount == 0:
+        raise ValueError("真实案例运行记录不存在。")
+
+
+def _decode_real_case_run(row: dict[str, Any]) -> dict[str, Any]:
+    row["config"] = _json_load(row.pop("config_json", ""), {})
+    row["source_snapshot"] = _json_load(
+        row.pop("source_snapshot_json", ""),
+        {},
+    )
+    row["deterministic"] = _json_load(
+        row.pop("deterministic_json", ""),
+        {},
+    )
+    row["llm_judge"] = _json_load(row.pop("llm_judge_json", ""), {})
+    row["result"] = _json_load(row.pop("result_json", ""), {})
+    return row
+
+
+def get_real_case_run(run_id: str) -> dict[str, Any] | None:
+    init_writing_db()
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM real_case_runs WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()
+    return _decode_real_case_run(dict(row)) if row else None
+
+
+def list_real_case_runs(
+    *,
+    case_id: str | None = None,
+) -> list[dict[str, Any]]:
+    init_writing_db()
+    query = "SELECT * FROM real_case_runs"
+    params: tuple[Any, ...] = ()
+    if case_id:
+        query += " WHERE case_id = ?"
+        params = (case_id,)
+    query += " ORDER BY created_at DESC"
+    with get_connection() as connection:
+        rows = connection.execute(query, params).fetchall()
+    return [_decode_real_case_run(dict(row)) for row in rows]
+
+
+def create_real_case_human_review(
+    run_id: str,
+    *,
+    blind_label: str,
+    scores: dict[str, int],
+    notes: str = "",
+) -> str:
+    required = (
+        "factual_reliability",
+        "character_consistency",
+        "readability",
+        "source_transparency",
+        "uncertainty_handling",
+    )
+    normalized = {name: int(scores[name]) for name in required}
+    if any(value < 1 or value > 5 for value in normalized.values()):
+        raise ValueError("人工评分必须在 1 到 5 之间。")
+    if get_real_case_run(run_id) is None:
+        raise ValueError("真实案例运行记录不存在。")
+    review_id = uuid.uuid4().hex
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO real_case_human_reviews (
+                review_id, run_id, blind_label, factual_reliability,
+                character_consistency, readability, source_transparency,
+                uncertainty_handling, notes, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                review_id,
+                run_id,
+                blind_label,
+                normalized["factual_reliability"],
+                normalized["character_consistency"],
+                normalized["readability"],
+                normalized["source_transparency"],
+                normalized["uncertainty_handling"],
+                notes.strip(),
+                utc_now_iso(),
+            ),
+        )
+    return review_id
+
+
+def list_real_case_human_reviews(
+    run_id: str,
+) -> list[dict[str, Any]]:
+    init_writing_db()
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM real_case_human_reviews
+            WHERE run_id = ? ORDER BY created_at DESC
+            """,
+            (run_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]

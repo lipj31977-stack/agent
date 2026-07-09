@@ -1,0 +1,22 @@
+{
+  "case_id": "feifei_li_research_evolution",
+  "title": "李飞飞研究方向演进",
+  "topic": "从 ImageNet、人本 AI 到空间智能：李飞飞研究主线如何演变？",
+  "characters": [
+    "李飞飞"
+  ],
+  "article_type": "人物分析",
+  "target_word_count": 1000,
+  "refresh_policy": "time_sensitive",
+  "capabilities": [
+    "cross_period_timeline",
+    "fact_opinion_separation",
+    "source_refresh"
+  ],
+  "source_ids": [
+    "STANFORD-PROFILE-FFL",
+    "STANFORD-HAI-IMAGENET",
+    "IMAGENET-2009",
+    "WORLDLABS-ABOUT"
+  ]
+}

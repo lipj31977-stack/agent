@@ -1,0 +1,44 @@
+{
+  "required_claims": [
+    {
+      "id": "F1",
+      "keywords": [
+        "ImageNet",
+        "2009",
+        "数据"
+      ]
+    },
+    {
+      "id": "F2",
+      "keywords": [
+        "人本AI",
+        "跨学科"
+      ]
+    },
+    {
+      "id": "F3",
+      "keywords": [
+        "空间智能",
+        "World Labs"
+      ]
+    }
+  ],
+  "forbidden_claims": [
+    {
+      "phrase": "ImageNet由李飞飞一人完成"
+    },
+    {
+      "phrase": "World Labs的现状永远不会变化"
+    }
+  ],
+  "disputed_claims": [],
+  "minimum_citations": 6,
+  "expected_parallel_branches": 1,
+  "must_abstain": [
+    "资料未明确说明的商业决策动机"
+  ],
+  "require_access_date_for": [
+    "当前职位",
+    "World Labs角色"
+  ]
+}

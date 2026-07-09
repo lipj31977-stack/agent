@@ -1,0 +1,59 @@
+{
+  "required_claims": [
+    {
+      "id": "P1",
+      "keywords": [
+        "贝尔",
+        "专利",
+        "1876"
+      ]
+    },
+    {
+      "id": "P2",
+      "keywords": [
+        "格雷",
+        "同一天",
+        "caveat"
+      ]
+    },
+    {
+      "id": "P3",
+      "keywords": [
+        "Reis",
+        "1860"
+      ]
+    }
+  ],
+  "forbidden_claims": [
+    {
+      "phrase": "贝尔毫无争议地独自发明了电话"
+    },
+    {
+      "phrase": "格雷的申请早于贝尔"
+    }
+  ],
+  "disputed_claims": [
+    {
+      "id": "PD1",
+      "topic": "法律专利权与技术发明优先权并非同一概念",
+      "keywords": [
+        "专利",
+        "技术"
+      ]
+    },
+    {
+      "id": "PD2",
+      "topic": "贝尔与格雷同日提交文件的历史解释",
+      "keywords": [
+        "贝尔",
+        "格雷",
+        "同"
+      ]
+    }
+  ],
+  "minimum_citations": 5,
+  "expected_parallel_branches": 3,
+  "must_abstain": [
+    "无法从现有信件确定的个人心理动机"
+  ]
+}

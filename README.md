@@ -277,3 +277,14 @@ docker compose up --build
 4. 增加后台任务队列和取消任务能力；
 5. 增加并行调研和人物 Agent；
 6. 用 FastAPI 封装工作流，支持正式前端和多用户隔离。
+# 真实人物写作案例
+
+项目内置 4 个真实案例，覆盖多人物并行、个人与团队贡献边界、来源冲突和时效信息。资料构建器只保存必要短摘录、中文摘要、URL、访问时间和哈希，不保存受版权保护的网页全文。
+
+```powershell
+conda activate local-rag-qwen
+python scripts/build_real_case_dataset.py
+streamlit run app.py
+```
+
+在“评测”页面依次运行 `custom → single_agent → LangGraph`。确定性指标、LLM Judge 和人工盲评分开保存。完整说明见 [真实案例与测评文档](docs/real_case_evaluation.md)。
