@@ -5,6 +5,9 @@ from dataclasses import dataclass, field
 
 @dataclass(frozen=True)
 class SourceSnippet:
+    source_id: str
+    chunk_id: str
+    doc_id: str
     file_name: str
     text: str
     page: int = 0
@@ -58,6 +61,7 @@ class CharacterProfile:
     motivations: list[str] = field(default_factory=list)
     conflicts: list[str] = field(default_factory=list)
     source_notes: list[SourceSnippet] = field(default_factory=list)
+    evidence_gaps: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

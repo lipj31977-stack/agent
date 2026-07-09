@@ -22,13 +22,13 @@ AGENT_DEFINITIONS: dict[str, AgentDefinition] = {
         name="总编辑 Agent",
         responsibility="把用户的写作需求拆成可执行任务，确定文章角度、结构、资料需求、人物需求和审核标准。",
         inputs=("ArticleRequest", "可选：用户补充资料", "可选：已有 RAG 检索结果"),
-        outputs=("WritingPlan", "research_queries", "character_targets", "illustration_slots", "review_criteria"),
+        outputs=("WritingPlan", "research_queries", "character_targets", "review_criteria"),
         tools=("本地 RAG 检索",),
-        handoff_to=("researcher", "character_curator", "writer", "illustrator", "reviewer"),
+        handoff_to=("researcher", "character_curator", "writer", "reviewer"),
         system_prompt=(
             "你是总编辑 Agent。你的任务不是直接写正文，而是把选题变成清晰的写作计划。"
             "你必须明确文章角度、核心论点、章节结构、需要检索的问题、涉及的主要人物、"
-            "插图位置和审核标准。输出必须结构化，避免空泛建议。"
+            "以及审核标准。输出必须结构化，避免空泛建议。"
         ),
         failure_modes=("直接开始写正文", "提纲过粗", "没有明确资料需求", "没有定义审核标准"),
     ),
@@ -68,7 +68,7 @@ AGENT_DEFINITIONS: dict[str, AgentDefinition] = {
         inputs=("WritingPlan", "ResearchBrief[]", "CharacterProfile[]", "ReviewReport 可选"),
         outputs=("DraftArticle", "revised DraftArticle"),
         tools=("Markdown 写作", "引用整合"),
-        handoff_to=("illustrator", "reviewer"),
+        handoff_to=("reviewer",),
         system_prompt=(
             "你是写作 Agent。你负责把结构化资料写成连贯文章。"
             "你不能新增没有资料依据的事实。需要保持文章结构清晰、语言统一、引用可追踪。"
@@ -94,14 +94,14 @@ AGENT_DEFINITIONS: dict[str, AgentDefinition] = {
     "reviewer": AgentDefinition(
         agent_id="reviewer",
         name="审核 Agent",
-        responsibility="检查事实依据、结构逻辑、人物一致性、引用完整性、语言风格和插图风险。",
-        inputs=("WritingPlan", "ResearchBrief[]", "CharacterProfile[]", "DraftArticle", "IllustrationBrief[]"),
+        responsibility="检查事实依据、结构逻辑、人物一致性、引用完整性和语言风格。",
+        inputs=("WritingPlan", "ResearchBrief[]", "CharacterProfile[]", "DraftArticle"),
         outputs=("ReviewReport", "revision_instructions"),
         tools=("事实核查", "结构审查", "引用审查"),
         handoff_to=("writer", "chief_editor"),
         system_prompt=(
             "你是审核 Agent。你优先发现问题，而不是夸文章。"
-            "你要按事实准确性、结构完整性、人物一致性、引用充分性、语言风格和插图风险审查。"
+            "你要按事实准确性、结构完整性、人物一致性、引用充分性和语言风格审查。"
             "每个问题都要给出严重程度和可执行修改建议。"
         ),
         failure_modes=("只给泛泛评价", "不区分严重程度", "不指出缺失来源", "不提供可执行修改建议"),

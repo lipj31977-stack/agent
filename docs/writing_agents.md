@@ -1,6 +1,6 @@
 # 写作 Agent 第一版定义
 
-当前版本只定义 agent 的职责、输入输出和执行顺序，不引入复杂自治协作。这样做的目的是让系统先变成稳定的“写作工作流”，后续再逐步升级成真正的多 agent 协作。
+当前版本实现可执行、可恢复的人物写作工作流。Agent 按固定顺序协作，每一步输出都会持久化，失败后复用已完成步骤。
 
 ## Agent 列表
 
@@ -10,8 +10,8 @@
 | 调研 Agent | 从本地资料库检索证据，整理资料简报 | 是 |
 | 人物档案 Agent | 为每个主要人物建立独立档案 | 是 |
 | 写作 Agent | 根据计划、资料、人物档案写初稿和修订稿 | 否，优先使用上游资料 |
-| 插图 Agent | 生成插图方案和图片 prompt | 可选 |
-| 审核 Agent | 检查事实、结构、引用、风格和插图风险 | 可选 |
+| 插图 Agent | 已定义但本期不执行 | 否 |
+| 审核 Agent | 检查事实、结构、人物一致性、引用和风格 | 否 |
 
 ## 推荐执行顺序
 
@@ -25,8 +25,6 @@ ArticleRequest
 人物档案 Agent：CharacterProfile[]
   ↓
 写作 Agent：DraftArticle
-  ↓
-插图 Agent：IllustrationBrief[]
   ↓
 审核 Agent：ReviewReport
   ↓
@@ -42,11 +40,14 @@ ArticleRequest
 - `ResearchBrief`：调研输出的资料简报；
 - `CharacterProfile`：人物档案；
 - `DraftArticle`：文章初稿或终稿；
-- `IllustrationBrief`：插图方案；
 - `ReviewReport`：审核报告。
 
 这些定义在 `src/writing_agents/schemas.py` 中。
 
-## 下一步
+## 证据与恢复规则
 
-下一步可以把总编辑 Agent 接入 Qwen，让它根据用户输入自动生成 `WritingPlan`。然后再让调研 Agent 调用现有 RAG 检索函数，生成 `ResearchBrief`。
+- 检索片段在项目内获得稳定的 `S1`、`S2` 等编号；
+- 正文只能引用来源目录中存在的编号；
+- 人物背景、时间线、动机和冲突没有资料时必须留空或标为资料缺口；
+- 项目和步骤分别写入 `writing_projects`、`writing_steps`；
+- 失败或中断后从未完成步骤继续，已完成步骤不重复调用模型。

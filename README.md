@@ -1,6 +1,6 @@
 # 本地 RAG 资料库（Qwen + Streamlit）
 
-这是一个适合作为“写作 Agent 项目资料底座”的本地 RAG MVP。
+这是一个基于本地 RAG 的人物写作 Agent 应用。
 
 它支持：
 
@@ -15,6 +15,10 @@
 - Markdown 按标题分节，DOCX 识别标题样式，PDF 保留页码；
 - 支持单个资料或全部资料重建索引；
 - 支持按 Chroma cosine distance 阈值过滤弱相关结果。
+- 一键执行人物写作的规划、调研、人物档案、初稿、审核和修订；
+- 为正文生成可校验的 `[S1]` 来源编号和文末来源表；
+- 使用 SQLite 持久化写作项目和每个 Agent 的输出；
+- 支持查看历史项目、从失败步骤重试和下载最终 Markdown。
 
 ## Streamlit 是否稳定
 
@@ -44,7 +48,8 @@ local-rag-qwen/
 ├── requirements.txt
 ├── .env.example
 ├── sample_docs/
-│   └── multi_agent_writing_notes.md
+│   ├── multi_agent_writing_notes.md
+│   └── fictional_character_profile.md
 ├── data/
 │   ├── uploads/
 │   ├── chroma/
@@ -61,15 +66,19 @@ local-rag-qwen/
     └── writing_agents/
         ├── definitions.py
         ├── schemas.py
-        └── workflow.py
+        ├── workflow.py
+        ├── runtime.py
+        └── project_db.py
 ```
 
-写作 Agent 的第一版定义见：
+人物写作 Agent 的定义与运行器见：
 
 - `docs/writing_agents.md`
 - `src/writing_agents/definitions.py`
 - `src/writing_agents/schemas.py`
 - `src/writing_agents/workflow.py`
+- `src/writing_agents/runtime.py`
+- `src/writing_agents/project_db.py`
 
 ## 安装
 
@@ -146,16 +155,22 @@ http://localhost:8501
 
 系统会返回回答，并展示引用片段。
 
-## 查看写作 Agent 工作情况
+## 执行人物写作
 
-页面中有“写作 Agent”标签页，可以查看：
+页面中的“写作 Agent”标签页提供完整人物写作流程：
 
-- 6 个写作 agent 的定义、职责、工具和失败模式；
-- 当前 agent 状态，例如“已定义”“RAG 可用，待执行”“待上游结果”；
-- 输入文章主题、受众、风格、人物后生成本次文章的工作流蓝图；
-- 每一步由哪个 agent 负责、需要什么输入、预期输出什么结果。
+1. 输入人物文章主题、受众、风格和目标字数；
+2. 可手动填写主要人物，也可以让总编辑从主题和资料推断；
+3. 选择资料范围，留空表示检索全部已入库资料；
+4. 点击“开始一键写作”；
+5. 查看规划、调研、人物档案、初稿、审核和修订记录；
+6. 在项目历史中重新打开或下载最终 Markdown。
 
-当前这个页面只展示 agent 工作流蓝图，还不会真正调用 Qwen 执行写作任务。下一阶段可以先接入总编辑 Agent，让它自动生成 `WritingPlan`。
+具体事实只允许来自本地资料。资料不足时系统会保留文章，但会明确显示资料缺口；
+未知来源编号不会进入文末来源表，项目会标记为“已完成（有警告）”。
+
+项目执行过程中每一步都会写入 SQLite。任务失败或程序中断后，可以从失败步骤重试，
+已经完成的上游步骤会直接复用。
 
 ## 重建索引
 
@@ -191,11 +206,20 @@ http://localhost:8501
 - 当前是单机本地版本，没有用户权限和多用户隔离；
 - 删除资料会同时删除 SQLite 记录、本地原文件和 Chroma 向量。
 
+## 运行测试
+
+```powershell
+conda activate local-rag-qwen
+pytest -q
+```
+
+自动化测试使用 mock 模型和临时 SQLite，不会消耗 Qwen API 额度。
+
 ## 后续改进建议
 
 1. 增加 OCR，支持扫描 PDF 和图片；
 2. 增加标签、资料分组、项目空间；
 3. 增加混合检索：向量检索 + 关键词检索 + 重排序；
-4. 把总编辑 Agent 接入 Qwen，自动生成 `WritingPlan`；
-5. 把调研 Agent 接入现有 RAG，自动生成 `ResearchBrief`；
-6. 用 FastAPI 把 RAG 能力封装成接口，供多 Agent 工作流调用。
+4. 增加人工编辑中间产物后继续执行；
+5. 增加后台任务队列和取消任务能力；
+6. 用 FastAPI 封装工作流，支持正式前端和多用户隔离。

@@ -14,11 +14,14 @@ from src.rag_service import (
 from src.vector_store import vector_count
 from src.writing_agents import (
     ArticleRequest,
-    build_workflow_blueprint,
+    create_writing_project,
+    delete_writing_project,
+    get_writing_project,
     get_agent_definition,
-    list_agent_definitions,
+    list_writing_projects,
+    retry_writing_project,
+    run_writing_project,
 )
-from src.writing_agents.workflow import format_workflow_blueprint_markdown
 
 
 st.set_page_config(page_title="本地 RAG 资料库", layout="wide")
@@ -79,7 +82,7 @@ def render_upload_tab() -> None:
 
     col_upload, col_hint = st.columns([1, 2])
     with col_upload:
-        submit = st.button("上传并入库", type="primary", use_container_width=True)
+        submit = st.button("上传并入库", type="primary", width="stretch")
     with col_hint:
         st.caption("重复文件会根据 SHA-256 自动跳过。文本型 PDF 可直接解析，扫描件 PDF 第一版暂不支持 OCR。")
 
@@ -120,7 +123,7 @@ def render_documents_tab() -> None:
         }
         for document in documents
     ]
-    st.dataframe(table_rows, hide_index=True, use_container_width=True)
+    st.dataframe(table_rows, hide_index=True, width="stretch")
 
     indexed_options = _document_options(documents)
     all_options = {
@@ -157,7 +160,7 @@ def render_documents_tab() -> None:
         else:
             st.error("删除失败，未找到该资料。")
 
-    if st.button("重建全部资料索引", disabled=not documents, use_container_width=True):
+    if st.button("重建全部资料索引", disabled=not documents, width="stretch"):
         with st.spinner("正在重建全部资料索引，这会重新调用 embedding API..."):
             summary = reindex_all_documents()
             if summary.failed:
@@ -205,8 +208,8 @@ def render_search_tab() -> None:
     )
 
     col_answer, col_retrieve = st.columns([1, 1])
-    run_answer = col_answer.button("生成回答", type="primary", use_container_width=True)
-    run_retrieve = col_retrieve.button("只检索片段", use_container_width=True)
+    run_answer = col_answer.button("生成回答", type="primary", width="stretch")
+    run_retrieve = col_retrieve.button("只检索片段", width="stretch")
 
     if run_answer or run_retrieve:
         try:
@@ -262,108 +265,250 @@ def _parse_character_names(raw_text: str) -> list[str]:
     return [item.strip() for item in normalized.split(",") if item.strip()]
 
 
-def _agent_runtime_status(agent_id: str, has_indexed_docs: bool) -> str:
-    if agent_id == "chief_editor":
-        return "已定义，待接入 Qwen 执行"
-    if agent_id in {"researcher", "character_curator"}:
-        return "RAG 可用，待执行" if has_indexed_docs else "缺少已入库资料"
-    if agent_id == "writer":
-        return "待写作计划和调研结果"
-    if agent_id == "illustrator":
-        return "待文章初稿"
-    if agent_id == "reviewer":
-        return "待文章和插图方案"
-    return "已定义"
+def _writing_status_label(status: str) -> str:
+    return {
+        "pending": "待执行",
+        "running": "执行中/已中断",
+        "completed": "已完成",
+        "completed_with_warnings": "已完成（有警告）",
+        "failed": "失败",
+    }.get(status, status)
+
+
+def _run_project_with_status(project_id: str, *, retry: bool = False) -> None:
+    with st.status("正在执行人物写作工作流…", expanded=True) as status_box:
+        def on_progress(step_id: str, status: str, message: str) -> None:
+            icon = {
+                "running": "⏳",
+                "completed": "✅",
+                "reused": "♻️",
+                "failed": "❌",
+                "completed_with_warnings": "⚠️",
+            }.get(status, "•")
+            status_box.write(f"{icon} `{step_id}`：{message}")
+
+        try:
+            if retry:
+                result = retry_writing_project(
+                    project_id,
+                    progress_callback=on_progress,
+                )
+            else:
+                result = run_writing_project(
+                    project_id,
+                    progress_callback=on_progress,
+                )
+        except Exception as exc:
+            status_box.update(label="写作任务失败", state="error", expanded=True)
+            st.error(f"执行失败：{exc}")
+            return
+
+        status_box.update(
+            label=f"写作任务完成：{_writing_status_label(result.status)}",
+            state="complete",
+            expanded=result.status != "completed",
+        )
+        st.session_state["selected_writing_project"] = project_id
+        if result.status == "completed":
+            st.success("人物文章已经完成并保存。")
+        else:
+            st.warning("人物文章已经生成，但存在资料或引用警告。")
+
+
+def _render_writing_project_detail(project_id: str) -> None:
+    project = get_writing_project(project_id)
+    if project is None:
+        st.warning("项目不存在或已被删除。")
+        return
+
+    col_status, col_updated, col_actions = st.columns([1, 1, 2])
+    col_status.metric("项目状态", _writing_status_label(project["status"]))
+    col_updated.metric("更新时间", project["updated_at"])
+    with col_actions:
+        retry_disabled = project["status"] not in {"pending", "running", "failed"}
+        retry_clicked = st.button(
+            "从失败步骤重试",
+            disabled=retry_disabled,
+            width="stretch",
+            key=f"retry_{project_id}",
+        )
+        delete_clicked = st.button(
+            "删除写作项目",
+            width="stretch",
+            key=f"delete_{project_id}",
+        )
+
+    if retry_clicked:
+        _run_project_with_status(project_id, retry=True)
+        st.rerun()
+    if delete_clicked:
+        if delete_writing_project(project_id):
+            st.session_state.pop("selected_writing_project", None)
+            st.success("写作项目已删除，原始资料未受影响。")
+            st.rerun()
+
+    if project["error_message"]:
+        st.error(
+            f"失败步骤：{project['current_step'] or '未知'}；"
+            f"错误：{project['error_message']}"
+        )
+    for warning in project["warnings"]:
+        st.warning(warning)
+
+    if project["steps"]:
+        st.markdown("#### Agent 执行记录")
+        step_rows = [
+            {
+                "步骤": step["step_id"],
+                "Agent": get_agent_definition(step["agent_id"]).name,
+                "状态": _writing_status_label(step["status"]),
+                "尝试次数": step["attempt_count"],
+                "错误": step["error_message"],
+            }
+            for step in project["steps"]
+        ]
+        st.dataframe(step_rows, hide_index=True, width="stretch")
+        for step in project["steps"]:
+            agent = get_agent_definition(step["agent_id"])
+            label = (
+                f"{agent.name} · {step['step_id']} · "
+                f"{_writing_status_label(step['status'])}"
+            )
+            with st.expander(label):
+                if step["result_markdown"]:
+                    st.markdown(step["result_markdown"])
+                elif step["error_message"]:
+                    st.error(step["error_message"])
+                else:
+                    st.caption("该步骤尚未产生输出。")
+
+    if project["final_markdown"]:
+        st.markdown("### 最终人物文章")
+        st.markdown(project["final_markdown"])
+        safe_name = "".join(
+            char if char.isalnum() or char in "-_" else "_"
+            for char in project["topic"]
+        ).strip("_") or "character_article"
+        st.download_button(
+            "下载 Markdown",
+            data=project["final_markdown"].encode("utf-8"),
+            file_name=f"{safe_name}.md",
+            mime="text/markdown",
+            type="primary",
+            width="stretch",
+            key=f"download_{project_id}",
+        )
 
 
 def render_agents_tab() -> None:
-    st.subheader("写作 Agent 工作台")
-    st.caption("当前页面展示 agent 定义和工作流蓝图。它还不会真正调用 Qwen 执行写作任务。")
-
+    st.subheader("人物写作 Agent 工作台")
+    st.caption("一键完成规划、调研、人物档案、初稿、审核和修订；所有步骤自动保存。")
+    settings = get_settings()
     documents = metadata_db.list_documents()
     indexed_options = _document_options(documents)
-    has_indexed_docs = bool(indexed_options)
-    agents = list_agent_definitions()
-
-    col_agents, col_docs, col_mode = st.columns([1, 1, 1])
-    col_agents.metric("已定义 Agent", len(agents))
-    col_docs.metric("可用资料", len(indexed_options))
-    col_mode.metric("执行模式", "蓝图展示")
-
-    st.markdown("### Agent 状态")
-    status_rows = [
-        {
-            "Agent": agent.name,
-            "ID": agent.agent_id,
-            "状态": _agent_runtime_status(agent.agent_id, has_indexed_docs),
-            "工具": "，".join(agent.tools) if agent.tools else "无",
-            "输出": "，".join(agent.outputs),
-        }
-        for agent in agents
+    active_agent_ids = [
+        "chief_editor",
+        "researcher",
+        "character_curator",
+        "writer",
+        "reviewer",
     ]
-    st.dataframe(status_rows, hide_index=True, use_container_width=True)
-
-    with st.expander("查看每个 Agent 的职责和失败模式"):
-        for agent in agents:
-            st.markdown(f"#### {agent.name}")
-            st.write(agent.responsibility)
-            st.caption(f"输入：{'，'.join(agent.inputs)}")
-            st.caption(f"输出：{'，'.join(agent.outputs)}")
-            st.caption(f"常见失败模式：{'，'.join(agent.failure_modes)}")
+    col_agents, col_docs, col_projects = st.columns([1, 1, 1])
+    col_agents.metric("参与 Agent", len(active_agent_ids))
+    col_docs.metric("可用资料", len(indexed_options))
+    col_projects.metric("写作项目", len(list_writing_projects()))
 
     st.divider()
-    st.markdown("### 生成本次文章工作流")
-    with st.form("agent_workflow_form"):
-        topic = st.text_input("文章主题", value="多 Agent 写作系统如何从本地 RAG 开始")
+    st.markdown("### 新建人物文章")
+    with st.form("character_writing_form"):
+        topic = st.text_input(
+            "人物文章主题",
+            placeholder="例如：林舟如何从基层工程师成长为社区技术带头人",
+        )
         col_type, col_audience = st.columns([1, 1])
-        article_type = col_type.selectbox("文章类型", ["长文", "教程", "项目复盘", "人物故事", "观点分析"], index=0)
-        audience = col_audience.text_input("目标读者", value="第一次做多 agent 项目的学习者")
+        article_type = col_type.selectbox(
+            "文章类型",
+            ["人物故事", "人物传记", "人物分析"],
+            index=0,
+        )
+        audience = col_audience.text_input("目标读者", value="普通读者")
         style = st.text_input("写作风格", value="清晰、直接、有依据")
         word_count = st.number_input("目标字数", min_value=500, max_value=10000, value=2000, step=500)
-        characters_raw = st.text_input("主要人物", placeholder="多个名字用逗号、顿号或换行分隔")
+        characters_raw = st.text_input(
+            "主要人物（可选）",
+            placeholder="留空时由总编辑从主题和资料推断；多人用逗号分隔",
+        )
         selected_docs = st.multiselect(
             "资料范围",
             options=list(indexed_options.keys()),
             format_func=lambda doc_id: indexed_options[doc_id],
-            placeholder="默认由后续调研 Agent 检索全部已入库资料",
+            placeholder="默认检索全部已入库资料",
         )
-        notes = st.text_area("补充要求", height=90, placeholder="例如：重点讲工程落地，不要写成营销文。")
-        submitted = st.form_submit_button("生成工作流蓝图", type="primary", use_container_width=True)
+        notes = st.text_area(
+            "补充要求",
+            height=90,
+            placeholder="例如：重点写关键转折，资料没有说明的动机不要推测。",
+        )
+        disabled_reason = ""
+        if not settings.has_api_key:
+            disabled_reason = "缺少 Qwen API Key"
+        elif not indexed_options:
+            disabled_reason = "请先上传并入库人物资料"
+        submitted = st.form_submit_button(
+            "开始一键写作",
+            type="primary",
+            width="stretch",
+            disabled=bool(disabled_reason),
+        )
+        if disabled_reason:
+            st.caption(f"当前不可执行：{disabled_reason}。")
 
-    if not submitted:
-        st.info("填写主题后生成工作流蓝图，就可以看到每个 agent 在本次文章中的工作安排。")
+    if submitted:
+        try:
+            request = ArticleRequest(
+                topic=topic,
+                article_type=article_type,
+                audience=audience,
+                style=style,
+                word_count=int(word_count),
+                major_characters=_parse_character_names(characters_raw),
+                selected_doc_ids=selected_docs,
+                notes=notes,
+            )
+            project_id = create_writing_project(request)
+            st.session_state["selected_writing_project"] = project_id
+            _run_project_with_status(project_id)
+        except Exception as exc:
+            st.error(f"无法创建写作任务：{exc}")
+
+    st.divider()
+    st.markdown("### 项目历史")
+    projects = list_writing_projects()
+    if not projects:
+        st.info("还没有人物写作项目。")
         return
-
-    request = ArticleRequest(
-        topic=topic,
-        article_type=article_type,
-        audience=audience,
-        style=style,
-        word_count=int(word_count),
-        major_characters=_parse_character_names(characters_raw),
-        selected_doc_ids=selected_docs,
-        notes=notes,
-    )
-    blueprint = build_workflow_blueprint(request)
-
-    st.markdown("### 本次工作流状态")
-    step_rows = []
-    for index, step in enumerate(blueprint.steps, start=1):
-        agent = get_agent_definition(step.agent_id)
-        step_rows.append(
-            {
-                "顺序": index,
-                "步骤": step.step_id,
-                "Agent": agent.name,
-                "当前状态": "已规划，待执行",
-                "任务": step.description,
-                "输出": "，".join(step.expected_outputs),
-            }
+    project_options = {
+        item["project_id"]: (
+            f"{item['topic']} · {_writing_status_label(item['status'])} · "
+            f"{item['updated_at']}"
         )
-    st.dataframe(step_rows, hide_index=True, use_container_width=True)
-
-    with st.expander("查看 Markdown 工作流蓝图", expanded=True):
-        st.markdown(format_workflow_blueprint_markdown(blueprint))
+        for item in projects
+    }
+    selected_from_state = st.session_state.get("selected_writing_project")
+    option_ids = list(project_options)
+    default_index = (
+        option_ids.index(selected_from_state)
+        if selected_from_state in project_options
+        else 0
+    )
+    selected_project = st.selectbox(
+        "选择项目",
+        options=option_ids,
+        format_func=lambda item: project_options[item],
+        index=default_index,
+    )
+    st.session_state["selected_writing_project"] = selected_project
+    _render_writing_project_detail(selected_project)
 
 
 def main() -> None:

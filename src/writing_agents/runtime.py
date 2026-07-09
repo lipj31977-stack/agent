@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Callable
 
-from src.config import get_settings
+from src import metadata_db
+from src.config import get_settings, require_api_key
 from src.qwen_client import generate_json
 from src.rag_service import retrieve_context
 
+from . import project_db
 from .definitions import get_agent_definition
 from .schemas import (
     ArticleRequest,
@@ -22,8 +25,13 @@ from .schemas import (
 )
 
 
+ProgressCallback = Callable[[str, str, str], None]
+_CITATION_PATTERN = re.compile(r"\[(S\d+)\]", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class AgentRunRecord:
+    step_id: str
     agent_id: str
     agent_name: str
     status: str
@@ -33,16 +41,23 @@ class AgentRunRecord:
     failure_modes: list[str]
     result_markdown: str
     error_message: str = ""
+    attempt_count: int = 0
 
 
 @dataclass(frozen=True)
 class WritingWorkflowResult:
+    project_id: str
+    status: str
     request: ArticleRequest
     plan: WritingPlan
     research_briefs: list[ResearchBrief]
+    character_profiles: list[CharacterProfile]
+    source_catalog: list[SourceSnippet]
     draft: DraftArticle
     review: ReviewReport
     final_draft: DraftArticle
+    final_markdown: str
+    warnings: list[str]
     records: list[AgentRunRecord]
 
 
@@ -87,27 +102,67 @@ def _clip_text(text: str, limit: int = 900) -> str:
     return text if len(text) <= limit else f"{text[:limit]}..."
 
 
-def _request_payload(request: ArticleRequest) -> dict[str, Any]:
-    return asdict(request)
+def _deduplicate(values: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        normalized = value.strip()
+        key = normalized.casefold()
+        if normalized and key not in seen:
+            seen.add(key)
+            result.append(normalized)
+    return result
 
 
-def _plan_payload(plan: WritingPlan) -> dict[str, Any]:
-    return asdict(plan)
-
-
-def _research_payload(research_briefs: list[ResearchBrief]) -> list[dict[str, Any]]:
-    return [asdict(brief) for brief in research_briefs]
-
-
-def _source_from_context(context: dict[str, Any]) -> SourceSnippet:
-    metadata = context.get("metadata", {})
+def _source_from_dict(data: dict[str, Any]) -> SourceSnippet:
     return SourceSnippet(
-        file_name=_as_text(metadata.get("file_name"), context.get("source", "未知来源")),
-        text=_clip_text(_as_text(context.get("text")), 700),
-        page=_as_int(metadata.get("page"), 0),
-        heading=_as_text(metadata.get("heading")),
-        relevance=float(context.get("relevance", 0.0) or 0.0),
+        source_id=_as_text(data.get("source_id")),
+        chunk_id=_as_text(data.get("chunk_id")),
+        doc_id=_as_text(data.get("doc_id")),
+        file_name=_as_text(data.get("file_name"), "未知来源"),
+        text=_as_text(data.get("text")),
+        page=_as_int(data.get("page"), 0),
+        heading=_as_text(data.get("heading")),
+        relevance=float(data.get("relevance", 0.0) or 0.0),
     )
+
+
+class _SourceRegistry:
+    def __init__(self, initial: list[SourceSnippet] | None = None) -> None:
+        self._sources: list[SourceSnippet] = []
+        self._by_chunk_id: dict[str, SourceSnippet] = {}
+        for source in initial or []:
+            self._sources.append(source)
+            self._by_chunk_id[source.chunk_id] = source
+
+    def add_context(self, context: dict[str, Any]) -> SourceSnippet:
+        metadata = context.get("metadata", {})
+        chunk_id = _as_text(
+            context.get("id"),
+            f"{metadata.get('doc_id', '')}:{metadata.get('chunk_index', '')}",
+        )
+        existing = self._by_chunk_id.get(chunk_id)
+        if existing is not None:
+            return existing
+        source = SourceSnippet(
+            source_id=f"S{len(self._sources) + 1}",
+            chunk_id=chunk_id,
+            doc_id=_as_text(metadata.get("doc_id")),
+            file_name=_as_text(
+                metadata.get("file_name"),
+                context.get("source", "未知来源"),
+            ),
+            text=_clip_text(_as_text(context.get("text")), 900),
+            page=_as_int(metadata.get("page"), 0),
+            heading=_as_text(metadata.get("heading")),
+            relevance=float(context.get("relevance", 0.0) or 0.0),
+        )
+        self._sources.append(source)
+        self._by_chunk_id[chunk_id] = source
+        return source
+
+    def all(self) -> list[SourceSnippet]:
+        return list(self._sources)
 
 
 def _normalize_outline(raw_outline: Any) -> list[OutlineSection]:
@@ -115,23 +170,31 @@ def _normalize_outline(raw_outline: Any) -> list[OutlineSection]:
     for item in _as_list(raw_outline):
         if isinstance(item, dict):
             title = _as_text(item.get("title") or item.get("标题"), "未命名章节")
-            purpose = _as_text(item.get("purpose") or item.get("作用"), "说明本章节要解决的问题。")
+            purpose = _as_text(
+                item.get("purpose") or item.get("作用"),
+                "说明本章节要解决的问题。",
+            )
             key_points = _as_text_list(item.get("key_points") or item.get("要点"))
         else:
             title = _as_text(item, "未命名章节")
-            purpose = "围绕文章主题展开。"
+            purpose = "围绕人物与文章主题展开。"
             key_points = []
-        outline.append(OutlineSection(title=title, purpose=purpose, key_points=key_points))
+        outline.append(
+            OutlineSection(title=title, purpose=purpose, key_points=key_points)
+        )
     return outline
 
 
-def _normalize_writing_plan(payload: dict[str, Any], request: ArticleRequest) -> WritingPlan:
+def _normalize_writing_plan(
+    payload: dict[str, Any],
+    request: ArticleRequest,
+) -> WritingPlan:
     outline = _normalize_outline(payload.get("outline") or payload.get("sections"))
     if not outline:
         outline = [
-            OutlineSection("问题背景", "说明为什么这个主题值得写。"),
-            OutlineSection("核心方法", "解释文章的主要论点和步骤。"),
-            OutlineSection("落地建议", "给读者可执行的行动建议。"),
+            OutlineSection("人物与时代背景", "交代有资料依据的背景。"),
+            OutlineSection("关键经历与选择", "按资料梳理关键事件及其影响。"),
+            OutlineSection("冲突、影响与评价", "基于来源总结人物的影响和资料边界。"),
         ]
 
     research_queries = _as_text_list(
@@ -141,69 +204,245 @@ def _normalize_writing_plan(payload: dict[str, Any], request: ArticleRequest) ->
     )
     while len(research_queries) < 3:
         fallback_index = len(research_queries) + 1
-        research_queries.append(f"{request.topic} 的关键依据问题 {fallback_index}")
+        research_queries.append(f"{request.topic} 人物资料问题 {fallback_index}")
 
-    character_targets = _as_text_list(
-        payload.get("character_targets") or payload.get("characters")
+    inferred_characters = _as_text_list(
+        payload.get("character_targets")
+        or payload.get("characters")
+        or payload.get("主要人物")
     )
-    if request.major_characters:
-        character_targets = list(dict.fromkeys([*character_targets, *request.major_characters]))
+    character_targets = _deduplicate(
+        [*request.major_characters, *inferred_characters]
+    )
 
-    return WritingPlan(
-        angle=_as_text(payload.get("angle") or payload.get("文章角度"), f"面向{request.audience}解释{request.topic}"),
-        thesis=_as_text(payload.get("thesis") or payload.get("核心论点"), f"{request.topic} 需要通过清晰流程和可靠资料来展开。"),
+    plan = WritingPlan(
+        angle=_as_text(
+            payload.get("angle") or payload.get("文章角度"),
+            f"面向{request.audience}讲述{request.topic}",
+        ),
+        thesis=_as_text(
+            payload.get("thesis") or payload.get("核心论点"),
+            f"基于本地资料梳理{request.topic}中的人物经历与影响。",
+        ),
         outline=outline,
-        research_queries=research_queries[:8],
+        research_queries=_deduplicate(research_queries)[:8],
         character_targets=character_targets,
-        illustration_slots=_as_text_list(payload.get("illustration_slots") or payload.get("插图位置")),
-        review_criteria=_as_text_list(payload.get("review_criteria") or payload.get("审核标准"))
-        or ["事实必须有资料依据", "结构完整", "引用可追踪", "语言符合目标读者"],
+        illustration_slots=[],
+        review_criteria=_as_text_list(
+            payload.get("review_criteria") or payload.get("审核标准")
+        )
+        or [
+            "具体事实必须有本地资料依据",
+            "人物时间线和身份保持一致",
+            "正文引用必须可追踪",
+            "语言和篇幅符合用户要求",
+        ],
+    )
+    if not plan.character_targets:
+        raise ValueError(
+            "总编辑未能从主题和资料中确定主要人物。请在“主要人物”中明确填写至少一个名字。"
+        )
+    return plan
+
+
+def _plan_from_dict(data: dict[str, Any]) -> WritingPlan:
+    return WritingPlan(
+        angle=_as_text(data.get("angle")),
+        thesis=_as_text(data.get("thesis")),
+        outline=[
+            OutlineSection(
+                title=_as_text(item.get("title")),
+                purpose=_as_text(item.get("purpose")),
+                key_points=_as_text_list(item.get("key_points")),
+            )
+            for item in _as_list(data.get("outline"))
+            if isinstance(item, dict)
+        ],
+        research_queries=_as_text_list(data.get("research_queries")),
+        character_targets=_as_text_list(data.get("character_targets")),
+        illustration_slots=[],
+        review_criteria=_as_text_list(data.get("review_criteria")),
     )
 
 
 def _normalize_research_brief(
     query: str,
     payload: dict[str, Any],
-    contexts: list[dict[str, Any]],
+    sources: list[SourceSnippet],
 ) -> ResearchBrief:
-    sources = [_source_from_context(context) for context in contexts]
     key_points = _as_text_list(payload.get("key_points") or payload.get("关键观点"))
-    if not key_points and contexts:
-        key_points = [f"资料片段显示：{_clip_text(context['text'], 120)}" for context in contexts[:3]]
-    open_questions = _as_text_list(payload.get("open_questions") or payload.get("资料缺口"))
-    if not contexts:
+    if not key_points and sources:
+        key_points = [
+            f"[{source.source_id}] {_clip_text(source.text, 140)}"
+            for source in sources[:3]
+        ]
+    open_questions = _as_text_list(
+        payload.get("open_questions") or payload.get("资料缺口")
+    )
+    if not sources:
         open_questions.append("本地资料库没有检索到足够相关的片段。")
     return ResearchBrief(
         query=query,
         key_points=key_points,
         sources=sources,
-        open_questions=list(dict.fromkeys(open_questions)),
+        open_questions=_deduplicate(open_questions),
     )
 
 
-def _normalize_draft(payload: dict[str, Any], plan: WritingPlan) -> DraftArticle:
-    body = _as_text(payload.get("body_markdown") or payload.get("body") or payload.get("正文"))
+def _research_brief_from_dict(data: dict[str, Any]) -> ResearchBrief:
+    return ResearchBrief(
+        query=_as_text(data.get("query")),
+        key_points=_as_text_list(data.get("key_points")),
+        sources=[
+            _source_from_dict(item)
+            for item in _as_list(data.get("sources"))
+            if isinstance(item, dict)
+        ],
+        open_questions=_as_text_list(data.get("open_questions")),
+    )
+
+
+def _normalize_character_profile(
+    character_name: str,
+    payload: dict[str, Any],
+    sources: list[SourceSnippet],
+) -> CharacterProfile:
+    gaps = _as_text_list(
+        payload.get("evidence_gaps")
+        or payload.get("open_questions")
+        or payload.get("资料缺口")
+    )
+    if not sources:
+        gaps.append("没有检索到该人物的可靠本地资料。")
+    return CharacterProfile(
+        name=character_name,
+        background=_as_text(
+            payload.get("background") or payload.get("背景"),
+            "本地资料不足，无法形成可靠背景描述。",
+        ),
+        timeline=_as_text_list(payload.get("timeline") or payload.get("时间线")),
+        motivations=_as_text_list(payload.get("motivations") or payload.get("动机")),
+        conflicts=_as_text_list(payload.get("conflicts") or payload.get("冲突")),
+        source_notes=sources,
+        evidence_gaps=_deduplicate(gaps),
+    )
+
+
+def _character_profile_from_dict(data: dict[str, Any]) -> CharacterProfile:
+    return CharacterProfile(
+        name=_as_text(data.get("name")),
+        background=_as_text(data.get("background")),
+        timeline=_as_text_list(data.get("timeline")),
+        motivations=_as_text_list(data.get("motivations")),
+        conflicts=_as_text_list(data.get("conflicts")),
+        source_notes=[
+            _source_from_dict(item)
+            for item in _as_list(data.get("source_notes"))
+            if isinstance(item, dict)
+        ],
+        evidence_gaps=_as_text_list(data.get("evidence_gaps")),
+    )
+
+
+def _valid_source_ids(source_catalog: list[SourceSnippet]) -> set[str]:
+    return {source.source_id.upper() for source in source_catalog}
+
+
+def _normalize_citation_id(value: str) -> str:
+    value = value.strip().upper()
+    match = re.fullmatch(r"\[?(S\d+)\]?", value)
+    return match.group(1) if match else ""
+
+
+def _normalize_draft(
+    payload: dict[str, Any],
+    plan: WritingPlan,
+    source_catalog: list[SourceSnippet],
+) -> DraftArticle:
+    body = _as_text(
+        payload.get("body_markdown") or payload.get("body") or payload.get("正文")
+    )
     if not body:
-        sections = "\n\n".join(f"## {section.title}\n\n{section.purpose}" for section in plan.outline)
-        body = f"# {_as_text(payload.get('title'), '文章初稿')}\n\n{sections}"
+        sections = "\n\n".join(
+            f"## {section.title}\n\n{section.purpose}" for section in plan.outline
+        )
+        body = f"# {_as_text(payload.get('title'), '人物文章初稿')}\n\n{sections}"
+    valid_ids = _valid_source_ids(source_catalog)
+    explicit_ids = {
+        citation_id
+        for citation_id in (
+            _normalize_citation_id(item)
+            for item in _as_text_list(
+                payload.get("citations") or payload.get("引用")
+            )
+        )
+        if citation_id in valid_ids
+    }
+    inline_ids = {
+        match.group(1).upper() for match in _CITATION_PATTERN.finditer(body)
+    }
+    citations = sorted(
+        explicit_ids | (inline_ids & valid_ids),
+        key=lambda item: int(item[1:]),
+    )
     return DraftArticle(
-        title=_as_text(payload.get("title") or payload.get("标题"), plan.outline[0].title if plan.outline else "文章初稿"),
+        title=_as_text(
+            payload.get("title") or payload.get("标题"),
+            plan.outline[0].title if plan.outline else "人物文章",
+        ),
         summary=_as_text(payload.get("summary") or payload.get("摘要"), plan.thesis),
         body_markdown=body,
-        citations=_as_text_list(payload.get("citations") or payload.get("引用")),
+        citations=citations,
     )
 
 
-def _normalize_review(payload: dict[str, Any], draft: DraftArticle) -> ReviewReport:
+def _draft_from_dict(data: dict[str, Any]) -> DraftArticle:
+    return DraftArticle(
+        title=_as_text(data.get("title")),
+        summary=_as_text(data.get("summary")),
+        body_markdown=_as_text(data.get("body_markdown")),
+        citations=_as_text_list(data.get("citations")),
+    )
+
+
+def _unknown_citations(
+    draft: DraftArticle,
+    source_catalog: list[SourceSnippet],
+) -> list[str]:
+    valid_ids = _valid_source_ids(source_catalog)
+    used_ids = {
+        match.group(1).upper()
+        for match in _CITATION_PATTERN.finditer(draft.body_markdown)
+    }
+    return sorted(used_ids - valid_ids, key=lambda item: int(item[1:]))
+
+
+def _normalize_review(
+    payload: dict[str, Any],
+    draft: DraftArticle,
+    source_catalog: list[SourceSnippet],
+) -> ReviewReport:
     issues: list[ReviewIssue] = []
     for item in _as_list(payload.get("issues") or payload.get("问题")):
         if isinstance(item, dict):
             issues.append(
                 ReviewIssue(
-                    severity=_as_text(item.get("severity") or item.get("严重程度"), "medium"),
-                    category=_as_text(item.get("category") or item.get("类别"), "quality"),
-                    message=_as_text(item.get("message") or item.get("问题描述"), "需要补充说明。"),
-                    suggested_fix=_as_text(item.get("suggested_fix") or item.get("修改建议"), "补充依据并修改表述。"),
+                    severity=_as_text(
+                        item.get("severity") or item.get("严重程度"),
+                        "medium",
+                    ),
+                    category=_as_text(
+                        item.get("category") or item.get("类别"),
+                        "quality",
+                    ),
+                    message=_as_text(
+                        item.get("message") or item.get("问题描述"),
+                        "需要补充说明。",
+                    ),
+                    suggested_fix=_as_text(
+                        item.get("suggested_fix") or item.get("修改建议"),
+                        "根据现有资料补充或收紧表述。",
+                    ),
                 )
             )
         elif _as_text(item):
@@ -212,7 +451,7 @@ def _normalize_review(payload: dict[str, Any], draft: DraftArticle) -> ReviewRep
                     severity="medium",
                     category="quality",
                     message=_as_text(item),
-                    suggested_fix="根据问题补充资料或调整表达。",
+                    suggested_fix="根据问题调整文章，但不得新增无来源事实。",
                 )
             )
 
@@ -221,38 +460,65 @@ def _normalize_review(payload: dict[str, Any], draft: DraftArticle) -> ReviewRep
             ReviewIssue(
                 severity="high",
                 category="citation",
-                message="草稿没有显式 citations 字段。",
-                suggested_fix="在正文关键结论后补充引用编号，并在 citations 中列出来源。",
+                message="草稿没有有效的来源编号。",
+                suggested_fix="在有资料依据的结论后加入有效的 [S编号]。",
+            )
+        )
+    unknown = _unknown_citations(draft, source_catalog)
+    if unknown:
+        issues.append(
+            ReviewIssue(
+                severity="high",
+                category="citation",
+                message=f"草稿包含未知来源编号：{', '.join(unknown)}。",
+                suggested_fix="删除未知编号或改为来源目录中存在的编号。",
             )
         )
 
     return ReviewReport(
-        overall_score=max(0, min(100, _as_int(payload.get("overall_score") or payload.get("score"), 70))),
+        overall_score=max(
+            0,
+            min(100, _as_int(payload.get("overall_score") or payload.get("score"), 70)),
+        ),
         issues=issues,
-        missing_sources=_as_text_list(payload.get("missing_sources") or payload.get("缺失来源")),
-        revision_instructions=_as_text_list(payload.get("revision_instructions") or payload.get("修订指令"))
+        missing_sources=_as_text_list(
+            payload.get("missing_sources") or payload.get("缺失来源")
+        ),
+        revision_instructions=_as_text_list(
+            payload.get("revision_instructions") or payload.get("修订指令")
+        )
         or [issue.suggested_fix for issue in issues],
     )
 
 
-def _record(
-    agent_id: str,
-    *,
-    status: str,
-    result_markdown: str,
-    error_message: str = "",
-) -> AgentRunRecord:
-    agent = get_agent_definition(agent_id)
-    return AgentRunRecord(
-        agent_id=agent.agent_id,
-        agent_name=agent.name,
-        status=status,
-        inputs=list(agent.inputs),
-        outputs=list(agent.outputs),
-        tools=list(agent.tools),
-        failure_modes=list(agent.failure_modes),
-        result_markdown=result_markdown,
-        error_message=error_message,
+def _review_from_dict(data: dict[str, Any]) -> ReviewReport:
+    return ReviewReport(
+        overall_score=_as_int(data.get("overall_score"), 0),
+        issues=[
+            ReviewIssue(
+                severity=_as_text(item.get("severity")),
+                category=_as_text(item.get("category")),
+                message=_as_text(item.get("message")),
+                suggested_fix=_as_text(item.get("suggested_fix")),
+            )
+            for item in _as_list(data.get("issues"))
+            if isinstance(item, dict)
+        ],
+        missing_sources=_as_text_list(data.get("missing_sources")),
+        revision_instructions=_as_text_list(data.get("revision_instructions")),
+    )
+
+
+def _request_from_dict(data: dict[str, Any]) -> ArticleRequest:
+    return ArticleRequest(
+        topic=_as_text(data.get("topic")),
+        article_type=_as_text(data.get("article_type"), "人物故事"),
+        audience=_as_text(data.get("audience"), "普通读者"),
+        style=_as_text(data.get("style"), "清晰、克制、有依据"),
+        word_count=_as_int(data.get("word_count"), 2000),
+        major_characters=_as_text_list(data.get("major_characters")),
+        selected_doc_ids=_as_text_list(data.get("selected_doc_ids")),
+        notes=_as_text(data.get("notes")),
     )
 
 
@@ -261,11 +527,13 @@ def generate_writing_plan(request: ArticleRequest) -> WritingPlan:
     payload = generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
-            "请根据 ArticleRequest 生成 WritingPlan JSON。\n"
+            "请根据人物类 ArticleRequest 生成 WritingPlan JSON。\n"
             "JSON 字段必须包含：angle, thesis, outline, research_queries, "
-            "character_targets, illustration_slots, review_criteria。\n"
-            "outline 中每项包含 title, purpose, key_points。\n\n"
-            f"ArticleRequest:\n{_json(_request_payload(request))}"
+            "character_targets, review_criteria。\n"
+            "outline 每项包含 title, purpose, key_points。\n"
+            "character_targets 至少包含一个从主题中识别出的主要人物；如果用户已经"
+            "指定人物，必须保留。不要规划插图。\n\n"
+            f"ArticleRequest:\n{_json(asdict(request))}"
         ),
     )
     return _normalize_writing_plan(payload, request)
@@ -273,7 +541,8 @@ def generate_writing_plan(request: ArticleRequest) -> WritingPlan:
 
 def run_research(
     plan: WritingPlan,
-    selected_doc_ids: list[str] | None = None,
+    selected_doc_ids: list[str] | None,
+    registry: _SourceRegistry,
 ) -> list[ResearchBrief]:
     agent = get_agent_definition("researcher")
     settings = get_settings()
@@ -286,151 +555,575 @@ def run_research(
             max_distance=settings.max_distance,
             selected_doc_ids=selected_doc_ids,
         )
-        context_payload = [
-            {
-                "source": context["source"],
-                "text": _clip_text(context["text"], 900),
-                "relevance": context.get("relevance", 0.0),
-            }
-            for context in contexts
-        ]
-        if contexts:
+        sources = [registry.add_context(context) for context in contexts]
+        if sources:
+            context_payload = [
+                {
+                    "source_id": source.source_id,
+                    "file_name": source.file_name,
+                    "text": source.text,
+                }
+                for source in sources
+            ]
             payload = generate_json(
                 system_prompt=agent.system_prompt,
                 user_prompt=(
-                    "请基于 RAG retrieved contexts 生成 ResearchBrief JSON。\n"
-                    "JSON 字段必须包含：key_points, open_questions。\n"
-                    "key_points 必须只来自给定资料片段，不要编造。\n\n"
-                    f"query:\n{query}\n\n"
-                    f"contexts:\n{_json(context_payload)}"
+                    "请只基于 contexts 生成 ResearchBrief JSON。\n"
+                    "字段必须包含 key_points 和 open_questions。每个关键观点必须带"
+                    "对应的 [S编号]，不得使用模型常识补充事实。\n\n"
+                    f"query:\n{query}\n\ncontexts:\n{_json(context_payload)}"
                 ),
             )
         else:
-            payload = {"key_points": [], "open_questions": ["没有检索到相关资料。"]}
-        briefs.append(_normalize_research_brief(query, payload, contexts))
-
+            payload = {
+                "key_points": [],
+                "open_questions": ["没有检索到相关本地资料。"],
+            }
+        briefs.append(_normalize_research_brief(query, payload, sources))
     return briefs
 
 
+def generate_character_profile(
+    character_name: str,
+    plan: WritingPlan,
+    selected_doc_ids: list[str] | None,
+    registry: _SourceRegistry,
+) -> CharacterProfile:
+    agent = get_agent_definition("character_curator")
+    settings = get_settings()
+    query = (
+        f"{character_name} 背景 生平 时间线 关键事件 动机 冲突 "
+        f"{plan.angle}"
+    )
+    contexts = retrieve_context(
+        query,
+        top_k=max(settings.top_k, 5),
+        max_distance=settings.max_distance,
+        selected_doc_ids=selected_doc_ids,
+    )
+    sources = [registry.add_context(context) for context in contexts]
+    if not sources:
+        return _normalize_character_profile(character_name, {}, [])
+
+    payload = generate_json(
+        system_prompt=agent.system_prompt,
+        user_prompt=(
+            "请只根据 contexts 为指定人物生成 CharacterProfile JSON。\n"
+            "字段必须包含 background, timeline, motivations, conflicts, "
+            "evidence_gaps。具体描述使用 [S编号] 标明依据；资料未明确说明的动机"
+            "必须留空或列入 evidence_gaps，不得推测。\n\n"
+            f"character_name:\n{character_name}\n\n"
+            f"WritingPlan:\n{_json(asdict(plan))}\n\n"
+            f"contexts:\n{_json([asdict(source) for source in sources])}"
+        ),
+    )
+    return _normalize_character_profile(character_name, payload, sources)
+
+
 def generate_draft(
+    request: ArticleRequest,
     plan: WritingPlan,
     research_briefs: list[ResearchBrief],
-    character_profiles: list[CharacterProfile] | None = None,
+    character_profiles: list[CharacterProfile],
+    source_catalog: list[SourceSnippet],
 ) -> DraftArticle:
     agent = get_agent_definition("writer")
     payload = generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
-            "请根据 WritingPlan、ResearchBrief[] 和 CharacterProfile[] 生成 DraftArticle JSON。\n"
-            "JSON 字段必须包含：title, summary, body_markdown, citations。\n"
-            "正文必须是 Markdown。具体事实只能来自 ResearchBrief sources，关键结论要保留 [来源] 线索。\n\n"
-            f"WritingPlan:\n{_json(_plan_payload(plan))}\n\n"
-            f"ResearchBrief[]:\n{_json(_research_payload(research_briefs))}\n\n"
-            f"CharacterProfile[]:\n{_json([asdict(profile) for profile in (character_profiles or [])])}"
+            "请生成 DraftArticle JSON，字段必须包含 title, summary, "
+            "body_markdown, citations。\n"
+            "正文必须是 Markdown，围绕人物展开，尽量达到目标字数。所有具体事实只能"
+            "来自 ResearchBrief 和 CharacterProfile，并在相关句子后使用来源目录中"
+            "存在的 [S编号]。资料不足的部分明确说明，禁止使用模型常识补全。"
+            "citations 只列实际使用的 S 编号。\n\n"
+            f"ArticleRequest:\n{_json(asdict(request))}\n\n"
+            f"WritingPlan:\n{_json(asdict(plan))}\n\n"
+            f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
+            f"CharacterProfile[]:\n{_json([asdict(item) for item in character_profiles])}\n\n"
+            f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}"
         ),
     )
-    return _normalize_draft(payload, plan)
+    return _normalize_draft(payload, plan, source_catalog)
 
 
 def review_draft(
+    request: ArticleRequest,
     plan: WritingPlan,
     research_briefs: list[ResearchBrief],
+    character_profiles: list[CharacterProfile],
+    source_catalog: list[SourceSnippet],
     draft: DraftArticle,
 ) -> ReviewReport:
     agent = get_agent_definition("reviewer")
     payload = generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
-            "请审核 DraftArticle，输出 ReviewReport JSON。\n"
-            "JSON 字段必须包含：overall_score, issues, missing_sources, revision_instructions。\n"
-            "issues 中每项包含 severity, category, message, suggested_fix。\n\n"
-            f"WritingPlan:\n{_json(_plan_payload(plan))}\n\n"
-            f"ResearchBrief[]:\n{_json(_research_payload(research_briefs))}\n\n"
+            "请审核人物 DraftArticle，输出 ReviewReport JSON。\n"
+            "字段必须包含 overall_score, issues, missing_sources, "
+            "revision_instructions；issues 每项包含 severity, category, message, "
+            "suggested_fix。\n"
+            "检查人物身份和时间线一致性、事实是否有来源、引用编号是否合法、文章结构、"
+            "目标字数和用户要求。不要建议加入来源目录之外的新事实。\n\n"
+            f"ArticleRequest:\n{_json(asdict(request))}\n\n"
+            f"WritingPlan:\n{_json(asdict(plan))}\n\n"
+            f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
+            f"CharacterProfile[]:\n{_json([asdict(item) for item in character_profiles])}\n\n"
+            f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}\n\n"
             f"DraftArticle:\n{_json(asdict(draft))}"
         ),
     )
-    return _normalize_review(payload, draft)
+    return _normalize_review(payload, draft, source_catalog)
 
 
 def revise_draft(
+    request: ArticleRequest,
     draft: DraftArticle,
     review_report: ReviewReport,
     plan: WritingPlan,
     research_briefs: list[ResearchBrief],
+    character_profiles: list[CharacterProfile],
+    source_catalog: list[SourceSnippet],
 ) -> DraftArticle:
     agent = get_agent_definition("writer")
     payload = generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
-            "请根据 ReviewReport 修订 DraftArticle，输出新的 DraftArticle JSON。\n"
-            "JSON 字段必须包含：title, summary, body_markdown, citations。\n"
-            "只能修正结构、引用、表达和缺失说明，不要新增没有来源的事实。\n\n"
-            f"WritingPlan:\n{_json(_plan_payload(plan))}\n\n"
-            f"ResearchBrief[]:\n{_json(_research_payload(research_briefs))}\n\n"
+            "请根据 ReviewReport 修订人物文章，输出新的 DraftArticle JSON。\n"
+            "字段必须包含 title, summary, body_markdown, citations。逐条处理审核意见，"
+            "只能使用 SourceCatalog 中的 [S编号]；不得新增没有来源的事实，也不得使用"
+            "不存在的来源编号。\n\n"
+            f"ArticleRequest:\n{_json(asdict(request))}\n\n"
+            f"WritingPlan:\n{_json(asdict(plan))}\n\n"
+            f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
+            f"CharacterProfile[]:\n{_json([asdict(item) for item in character_profiles])}\n\n"
+            f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}\n\n"
             f"Original DraftArticle:\n{_json(asdict(draft))}\n\n"
             f"ReviewReport:\n{_json(asdict(review_report))}"
         ),
     )
-    return _normalize_draft(payload, plan)
+    return _normalize_draft(payload, plan, source_catalog)
 
 
-def run_writing_workflow(request: ArticleRequest) -> WritingWorkflowResult:
+def _execute_step(
+    project_id: str,
+    *,
+    step_id: str,
+    step_order: int,
+    agent_id: str,
+    input_payload: dict[str, Any],
+    action: Callable[[], tuple[dict[str, Any], str]],
+    progress_callback: ProgressCallback | None,
+) -> dict[str, Any]:
+    existing = project_db.get_step(project_id, step_id)
+    if existing and existing["status"] == "completed":
+        if progress_callback:
+            progress_callback(step_id, "reused", "复用已完成结果")
+        return existing["output"]
+
+    agent = get_agent_definition(agent_id)
+    project_db.update_project(
+        project_id,
+        status="running",
+        current_step=step_id,
+        error_message="",
+    )
+    project_db.start_step(
+        project_id,
+        step_id=step_id,
+        step_order=step_order,
+        agent_id=agent_id,
+        input_payload=input_payload,
+    )
+    if progress_callback:
+        progress_callback(step_id, "running", f"{agent.name}正在执行")
+    try:
+        output_payload, result_markdown = action()
+        project_db.complete_step(
+            project_id,
+            step_id=step_id,
+            output_payload=output_payload,
+            result_markdown=result_markdown,
+        )
+    except Exception as exc:
+        message = str(exc) or exc.__class__.__name__
+        project_db.fail_step(project_id, step_id=step_id, error_message=message)
+        project_db.update_project(
+            project_id,
+            status="failed",
+            current_step=step_id,
+            error_message=message,
+        )
+        if progress_callback:
+            progress_callback(step_id, "failed", message)
+        raise
+    if progress_callback:
+        progress_callback(step_id, "completed", f"{agent.name}已完成")
+    return output_payload
+
+
+def _preflight_project(project_id: str, request: ArticleRequest) -> None:
+    try:
+        require_api_key()
+        indexed_ids = {
+            item["doc_id"]
+            for item in metadata_db.list_documents()
+            if item["status"] == "indexed"
+        }
+        if not indexed_ids:
+            raise RuntimeError("没有可用的已入库资料，无法开始人物写作。")
+        missing = set(request.selected_doc_ids) - indexed_ids
+        if missing:
+            raise RuntimeError("所选资料已被删除或尚未成功入库，请重新选择资料。")
+    except Exception as exc:
+        project_db.update_project(
+            project_id,
+            status="failed",
+            current_step="preflight",
+            error_message=str(exc),
+        )
+        raise
+
+
+def create_writing_project(request: ArticleRequest) -> str:
+    if not request.topic.strip():
+        raise ValueError("文章主题不能为空。")
+    if request.word_count < 500 or request.word_count > 10000:
+        raise ValueError("目标字数必须在 500 到 10000 之间。")
+    return project_db.create_project(asdict(request))
+
+
+def _records_for_project(project_id: str) -> list[AgentRunRecord]:
     records: list[AgentRunRecord] = []
-
-    plan = generate_writing_plan(request)
-    records.append(
-        _record(
-            "chief_editor",
-            status="完成",
-            result_markdown=format_writing_plan_markdown(plan),
+    for step in project_db.list_steps(project_id):
+        agent = get_agent_definition(step["agent_id"])
+        records.append(
+            AgentRunRecord(
+                step_id=step["step_id"],
+                agent_id=agent.agent_id,
+                agent_name=agent.name,
+                status=step["status"],
+                inputs=list(agent.inputs),
+                outputs=list(agent.outputs),
+                tools=list(agent.tools),
+                failure_modes=list(agent.failure_modes),
+                result_markdown=step["result_markdown"],
+                error_message=step["error_message"],
+                attempt_count=step["attempt_count"],
+            )
         )
+    return records
+
+
+def run_writing_project(
+    project_id: str,
+    *,
+    progress_callback: ProgressCallback | None = None,
+) -> WritingWorkflowResult:
+    project = project_db.get_project(project_id)
+    if project is None:
+        raise ValueError("写作项目不存在。")
+    request = _request_from_dict(project["request"])
+    _preflight_project(project_id, request)
+    selected_doc_ids = request.selected_doc_ids or None
+
+    plan_output = _execute_step(
+        project_id,
+        step_id="plan",
+        step_order=10,
+        agent_id="chief_editor",
+        input_payload={"request": asdict(request)},
+        action=lambda: _plan_step_output(request),
+        progress_callback=progress_callback,
+    )
+    plan = _plan_from_dict(plan_output["plan"])
+
+    registry = _SourceRegistry()
+    research_output = _execute_step(
+        project_id,
+        step_id="research",
+        step_order=20,
+        agent_id="researcher",
+        input_payload={
+            "research_queries": plan.research_queries,
+            "selected_doc_ids": request.selected_doc_ids,
+        },
+        action=lambda: _research_step_output(plan, selected_doc_ids, registry),
+        progress_callback=progress_callback,
+    )
+    research_briefs = [
+        _research_brief_from_dict(item)
+        for item in _as_list(research_output.get("research_briefs"))
+        if isinstance(item, dict)
+    ]
+    registry = _SourceRegistry(
+        [
+            _source_from_dict(item)
+            for item in _as_list(research_output.get("source_catalog"))
+            if isinstance(item, dict)
+        ]
     )
 
-    research_briefs = run_research(plan, selected_doc_ids=request.selected_doc_ids)
-    records.append(
-        _record(
-            "researcher",
-            status="完成",
-            result_markdown=format_research_briefs_markdown(research_briefs),
+    character_profiles: list[CharacterProfile] = []
+    for index, character_name in enumerate(plan.character_targets, start=1):
+        step_id = f"character_{index}"
+        profile_output = _execute_step(
+            project_id,
+            step_id=step_id,
+            step_order=30 + index,
+            agent_id="character_curator",
+            input_payload={
+                "character_name": character_name,
+                "selected_doc_ids": request.selected_doc_ids,
+            },
+            action=lambda name=character_name: _character_step_output(
+                name,
+                plan,
+                selected_doc_ids,
+                registry,
+            ),
+            progress_callback=progress_callback,
         )
-    )
+        character_profiles.append(
+            _character_profile_from_dict(profile_output["character_profile"])
+        )
+        registry = _SourceRegistry(
+            [
+                _source_from_dict(item)
+                for item in _as_list(profile_output.get("source_catalog"))
+                if isinstance(item, dict)
+            ]
+        )
 
-    draft = generate_draft(plan, research_briefs, character_profiles=[])
-    records.append(
-        _record(
-            "writer",
-            status="初稿完成",
-            result_markdown=format_draft_markdown(draft),
-        )
+    source_catalog = registry.all()
+    draft_output = _execute_step(
+        project_id,
+        step_id="draft",
+        step_order=100,
+        agent_id="writer",
+        input_payload={
+            "plan": asdict(plan),
+            "character_names": [item.name for item in character_profiles],
+            "source_ids": [item.source_id for item in source_catalog],
+        },
+        action=lambda: _draft_step_output(
+            request,
+            plan,
+            research_briefs,
+            character_profiles,
+            source_catalog,
+        ),
+        progress_callback=progress_callback,
     )
+    draft = _draft_from_dict(draft_output["draft"])
 
-    review = review_draft(plan, research_briefs, draft)
-    records.append(
-        _record(
-            "reviewer",
-            status="完成",
-            result_markdown=format_review_report_markdown(review),
-        )
+    review_output = _execute_step(
+        project_id,
+        step_id="review",
+        step_order=110,
+        agent_id="reviewer",
+        input_payload={"draft": asdict(draft)},
+        action=lambda: _review_step_output(
+            request,
+            plan,
+            research_briefs,
+            character_profiles,
+            source_catalog,
+            draft,
+        ),
+        progress_callback=progress_callback,
     )
+    review = _review_from_dict(review_output["review"])
 
-    final_draft = revise_draft(draft, review, plan, research_briefs)
-    records.append(
-        _record(
-            "writer",
-            status="修订完成",
-            result_markdown=format_draft_markdown(final_draft),
-        )
+    revise_output = _execute_step(
+        project_id,
+        step_id="revise",
+        step_order=120,
+        agent_id="writer",
+        input_payload={
+            "draft": asdict(draft),
+            "review": asdict(review),
+        },
+        action=lambda: _revise_step_output(
+            request,
+            draft,
+            review,
+            plan,
+            research_briefs,
+            character_profiles,
+            source_catalog,
+        ),
+        progress_callback=progress_callback,
     )
+    final_draft = _draft_from_dict(revise_output["final_draft"])
+
+    warnings: list[str] = []
+    for profile in character_profiles:
+        if profile.evidence_gaps:
+            warnings.append(
+                f"{profile.name}存在资料缺口：{'；'.join(profile.evidence_gaps)}"
+            )
+    unknown = _unknown_citations(final_draft, source_catalog)
+    if unknown:
+        warnings.append(f"终稿包含未知引用编号：{', '.join(unknown)}")
+    if not final_draft.citations:
+        warnings.append("终稿没有通过校验的正文引用。")
+    warnings = _deduplicate(warnings)
+    final_markdown = format_final_article_markdown(final_draft, source_catalog)
+    status = "completed_with_warnings" if warnings else "completed"
+    project_db.update_project(
+        project_id,
+        status=status,
+        current_step="",
+        final_markdown=final_markdown,
+        warnings=warnings,
+        error_message="",
+    )
+    if progress_callback:
+        progress_callback("workflow", status, "人物文章写作流程已完成")
 
     return WritingWorkflowResult(
+        project_id=project_id,
+        status=status,
         request=request,
         plan=plan,
         research_briefs=research_briefs,
+        character_profiles=character_profiles,
+        source_catalog=source_catalog,
         draft=draft,
         review=review,
         final_draft=final_draft,
-        records=records,
+        final_markdown=final_markdown,
+        warnings=warnings,
+        records=_records_for_project(project_id),
     )
+
+
+def retry_writing_project(
+    project_id: str,
+    *,
+    progress_callback: ProgressCallback | None = None,
+) -> WritingWorkflowResult:
+    project = project_db.get_project(project_id)
+    if project is None:
+        raise ValueError("写作项目不存在。")
+    if project["status"] not in {"failed", "running", "pending"}:
+        raise ValueError("只有失败、中断或尚未执行的项目可以重试。")
+    return run_writing_project(project_id, progress_callback=progress_callback)
+
+
+def get_writing_project(project_id: str) -> dict[str, Any] | None:
+    project = project_db.get_project(project_id)
+    if project is None:
+        return None
+    project["steps"] = project_db.list_steps(project_id)
+    return project
+
+
+def list_writing_projects() -> list[dict[str, Any]]:
+    return project_db.list_projects()
+
+
+def delete_writing_project(project_id: str) -> bool:
+    return project_db.delete_project(project_id)
+
+
+def _plan_step_output(request: ArticleRequest) -> tuple[dict[str, Any], str]:
+    plan = generate_writing_plan(request)
+    return {"plan": asdict(plan)}, format_writing_plan_markdown(plan)
+
+
+def _research_step_output(
+    plan: WritingPlan,
+    selected_doc_ids: list[str] | None,
+    registry: _SourceRegistry,
+) -> tuple[dict[str, Any], str]:
+    briefs = run_research(plan, selected_doc_ids, registry)
+    return (
+        {
+            "research_briefs": [asdict(item) for item in briefs],
+            "source_catalog": [asdict(item) for item in registry.all()],
+        },
+        format_research_briefs_markdown(briefs),
+    )
+
+
+def _character_step_output(
+    character_name: str,
+    plan: WritingPlan,
+    selected_doc_ids: list[str] | None,
+    registry: _SourceRegistry,
+) -> tuple[dict[str, Any], str]:
+    profile = generate_character_profile(
+        character_name,
+        plan,
+        selected_doc_ids,
+        registry,
+    )
+    return (
+        {
+            "character_profile": asdict(profile),
+            "source_catalog": [asdict(item) for item in registry.all()],
+        },
+        format_character_profile_markdown(profile),
+    )
+
+
+def _draft_step_output(
+    request: ArticleRequest,
+    plan: WritingPlan,
+    research_briefs: list[ResearchBrief],
+    character_profiles: list[CharacterProfile],
+    source_catalog: list[SourceSnippet],
+) -> tuple[dict[str, Any], str]:
+    draft = generate_draft(
+        request,
+        plan,
+        research_briefs,
+        character_profiles,
+        source_catalog,
+    )
+    return {"draft": asdict(draft)}, format_draft_markdown(draft)
+
+
+def _review_step_output(
+    request: ArticleRequest,
+    plan: WritingPlan,
+    research_briefs: list[ResearchBrief],
+    character_profiles: list[CharacterProfile],
+    source_catalog: list[SourceSnippet],
+    draft: DraftArticle,
+) -> tuple[dict[str, Any], str]:
+    review = review_draft(
+        request,
+        plan,
+        research_briefs,
+        character_profiles,
+        source_catalog,
+        draft,
+    )
+    return {"review": asdict(review)}, format_review_report_markdown(review)
+
+
+def _revise_step_output(
+    request: ArticleRequest,
+    draft: DraftArticle,
+    review: ReviewReport,
+    plan: WritingPlan,
+    research_briefs: list[ResearchBrief],
+    character_profiles: list[CharacterProfile],
+    source_catalog: list[SourceSnippet],
+) -> tuple[dict[str, Any], str]:
+    final_draft = revise_draft(
+        request,
+        draft,
+        review,
+        plan,
+        research_briefs,
+        character_profiles,
+        source_catalog,
+    )
+    return {"final_draft": asdict(final_draft)}, format_draft_markdown(final_draft)
 
 
 def format_writing_plan_markdown(plan: WritingPlan) -> str:
@@ -439,17 +1132,19 @@ def format_writing_plan_markdown(plan: WritingPlan) -> str:
         "",
         f"- 文章角度：{plan.angle}",
         f"- 核心论点：{plan.thesis}",
+        f"- 主要人物：{'、'.join(plan.character_targets)}",
         "",
         "#### 提纲",
     ]
     for index, section in enumerate(plan.outline, start=1):
         points = "；".join(section.key_points) if section.key_points else "暂无"
-        lines.append(f"{index}. **{section.title}**：{section.purpose}（要点：{points}）")
+        lines.append(
+            f"{index}. **{section.title}**：{section.purpose}（要点：{points}）"
+        )
     lines.extend(["", "#### 调研问题"])
     lines.extend(f"- {query}" for query in plan.research_queries)
-    if plan.review_criteria:
-        lines.extend(["", "#### 审核标准"])
-        lines.extend(f"- {item}" for item in plan.review_criteria)
+    lines.extend(["", "#### 审核标准"])
+    lines.extend(f"- {item}" for item in plan.review_criteria)
     return "\n".join(lines)
 
 
@@ -462,7 +1157,10 @@ def format_research_briefs_markdown(briefs: list[ResearchBrief]) -> str:
         for source in brief.sources:
             location = f"第 {source.page} 页" if source.page else source.heading
             suffix = f"（{location}）" if location else ""
-            lines.append(f"- {source.file_name}{suffix} relevance={source.relevance:.2f}")
+            lines.append(
+                f"- [{source.source_id}] {source.file_name}{suffix} "
+                f"relevance={source.relevance:.2f}"
+            )
         if brief.open_questions:
             lines.append("资料缺口：")
             lines.extend(f"- {question}" for question in brief.open_questions)
@@ -470,13 +1168,32 @@ def format_research_briefs_markdown(briefs: list[ResearchBrief]) -> str:
     return "\n".join(lines)
 
 
+def format_character_profile_markdown(profile: CharacterProfile) -> str:
+    lines = [
+        f"### 人物档案：{profile.name}",
+        "",
+        f"**背景：** {profile.background}",
+        "",
+        "#### 时间线",
+    ]
+    lines.extend(f"- {item}" for item in (profile.timeline or ["暂无可靠资料"]))
+    lines.extend(["", "#### 动机"])
+    lines.extend(f"- {item}" for item in (profile.motivations or ["暂无可靠资料"]))
+    lines.extend(["", "#### 冲突"])
+    lines.extend(f"- {item}" for item in (profile.conflicts or ["暂无可靠资料"]))
+    if profile.evidence_gaps:
+        lines.extend(["", "#### 资料缺口"])
+        lines.extend(f"- {item}" for item in profile.evidence_gaps)
+    return "\n".join(lines)
+
+
 def format_draft_markdown(draft: DraftArticle) -> str:
-    citations = "\n".join(f"- {item}" for item in draft.citations) or "- 暂无显式引用"
+    citations = "、".join(f"[{item}]" for item in draft.citations) or "暂无有效引用"
     return (
         f"### {draft.title}\n\n"
         f"**摘要：** {draft.summary}\n\n"
         f"{draft.body_markdown}\n\n"
-        f"#### Citations\n{citations}"
+        f"**已用来源：** {citations}"
     )
 
 
@@ -485,7 +1202,8 @@ def format_review_report_markdown(report: ReviewReport) -> str:
     if report.issues:
         for issue in report.issues:
             lines.append(
-                f"- [{issue.severity}] {issue.category}：{issue.message}；建议：{issue.suggested_fix}"
+                f"- [{issue.severity}] {issue.category}：{issue.message}；"
+                f"建议：{issue.suggested_fix}"
             )
     else:
         lines.append("- 未发现明显问题")
@@ -495,4 +1213,51 @@ def format_review_report_markdown(report: ReviewReport) -> str:
     if report.revision_instructions:
         lines.extend(["", "#### 修订指令"])
         lines.extend(f"- {item}" for item in report.revision_instructions)
+    return "\n".join(lines)
+
+
+def _escape_table_cell(value: str) -> str:
+    return value.replace("|", "\\|").replace("\n", " ")
+
+
+def format_final_article_markdown(
+    draft: DraftArticle,
+    source_catalog: list[SourceSnippet],
+) -> str:
+    valid_ids = set(draft.citations)
+    cited_sources = [
+        source for source in source_catalog if source.source_id in valid_ids
+    ]
+    lines = [
+        f"# {draft.title}",
+        "",
+        f"> {draft.summary}",
+        "",
+        draft.body_markdown.strip(),
+        "",
+        "## 来源",
+        "",
+    ]
+    if not cited_sources:
+        lines.append("本文没有通过校验的来源引用。")
+        return "\n".join(lines)
+    lines.extend(
+        [
+            "| 编号 | 文件 | 位置 | 片段 |",
+            "|---|---|---|---|",
+        ]
+    )
+    for source in cited_sources:
+        location_parts = []
+        if source.page:
+            location_parts.append(f"第 {source.page} 页")
+        if source.heading:
+            location_parts.append(source.heading)
+        chunk_index = source.chunk_id.rsplit(":", 1)[-1]
+        location_parts.append(f"片段 {chunk_index}")
+        lines.append(
+            f"| [{source.source_id}] | {_escape_table_cell(source.file_name)} | "
+            f"{_escape_table_cell('，'.join(location_parts))} | "
+            f"{_escape_table_cell(_clip_text(source.text, 180))} |"
+        )
     return "\n".join(lines)

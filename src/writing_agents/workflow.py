@@ -9,7 +9,7 @@ def build_workflow_blueprint(request: ArticleRequest) -> WorkflowBlueprint:
         WorkflowStep(
             step_id="plan",
             agent_id="chief_editor",
-            description="拆解选题，生成文章角度、提纲、调研问题、人物列表、插图位和审核标准。",
+            description="拆解选题，生成文章角度、提纲、调研问题、人物列表和审核标准。",
             required_inputs=["ArticleRequest"],
             expected_outputs=["WritingPlan"],
         ),
@@ -43,17 +43,10 @@ def build_workflow_blueprint(request: ArticleRequest) -> WorkflowBlueprint:
                 expected_outputs=["DraftArticle"],
             ),
             WorkflowStep(
-                step_id="illustrations",
-                agent_id="illustrator",
-                description="根据文章结构生成插图方案和图片生成 prompt。",
-                required_inputs=["WritingPlan.illustration_slots", "DraftArticle", "ResearchBrief[]"],
-                expected_outputs=["IllustrationBrief[]"],
-            ),
-            WorkflowStep(
                 step_id="review",
                 agent_id="reviewer",
-                description="审核事实、结构、人物一致性、引用、语言风格和插图风险。",
-                required_inputs=["WritingPlan", "ResearchBrief[]", "CharacterProfile[]", "DraftArticle", "IllustrationBrief[]"],
+                description="审核事实、结构、人物一致性、引用和语言风格。",
+                required_inputs=["WritingPlan", "ResearchBrief[]", "CharacterProfile[]", "DraftArticle"],
                 expected_outputs=["ReviewReport"],
             ),
             WorkflowStep(
