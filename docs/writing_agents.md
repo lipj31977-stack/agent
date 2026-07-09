@@ -1,6 +1,6 @@
 # 写作 Agent 第一版定义
 
-当前版本实现可执行、可恢复的人物写作工作流。Agent 按固定顺序协作，每一步输出都会持久化，失败后复用已完成步骤。
+当前版本实现可执行、可恢复的人物写作状态机。主流程保持可解释，审核结果可以动态路由返工；每一步输出都会持久化，失败后复用已完成步骤。
 
 ## Agent 列表
 
@@ -19,14 +19,17 @@
 ArticleRequest
   ↓
 总编辑 Agent：WritingPlan
+  ↓ 人工审批/编辑
   ↓
 调研 Agent：ResearchBrief[]
   ↓
 人物档案 Agent：CharacterProfile[]
+  ↓ 人工审批/编辑
   ↓
 写作 Agent：DraftArticle
   ↓
 审核 Agent：ReviewReport
+  ↓ 按问题类型路由，最多两轮
   ↓
 写作 Agent：最终修订稿
 ```
@@ -51,3 +54,12 @@ ArticleRequest
 - 人物背景、时间线、动机和冲突没有资料时必须留空或标为资料缺口；
 - 项目和步骤分别写入 `writing_projects`、`writing_steps`；
 - 失败或中断后从未完成步骤继续，已完成步骤不重复调用模型。
+- 用户补充事实使用 `[U编号]`，本地资料继续使用 `[S编号]`；
+- 审核问题路由到调研、人物或写作 Agent，两轮未解决则暂停等待人工处理。
+
+## 编排器对照
+
+- `CustomOrchestrator` 直接驱动项目自研状态机；
+- `LangGraphOrchestrator` 使用 `thread_id`、SQLite checkpointer 和 `interrupt()`；
+- `SingleAgentOrchestrator` 提供成本和质量基线；
+- 三者共享 `ArticleRequest`、`ApprovalDecision`、`WorkflowState` 和评测指标。

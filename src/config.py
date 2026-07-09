@@ -13,6 +13,7 @@ DATA_DIR = PROJECT_ROOT / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 CHROMA_DIR = DATA_DIR / "chroma"
 METADATA_DB_PATH = DATA_DIR / "metadata.sqlite"
+LANGGRAPH_DB_PATH = DATA_DIR / "langgraph_checkpoints.sqlite"
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 DEFAULT_CHAT_MODEL = "qwen3.7-max"

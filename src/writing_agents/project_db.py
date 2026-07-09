@@ -10,6 +10,9 @@ from src.metadata_db import get_connection, utc_now_iso
 PROJECT_STATUSES = {
     "pending",
     "running",
+    "waiting_plan_approval",
+    "waiting_profile_approval",
+    "waiting_manual_intervention",
     "completed",
     "completed_with_warnings",
     "failed",
@@ -30,8 +33,23 @@ def _json_load(value: str, default: Any) -> Any:
         return default
 
 
+def _ensure_column(
+    connection,
+    table: str,
+    column: str,
+    declaration: str,
+) -> None:
+    columns = {
+        row["name"]
+        for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in columns:
+        connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+
 def init_writing_db() -> None:
     with get_connection() as connection:
+        connection.execute("PRAGMA foreign_keys = ON")
         connection.execute(
             """
             CREATE TABLE IF NOT EXISTS writing_projects (
@@ -40,6 +58,10 @@ def init_writing_db() -> None:
                 request_json TEXT NOT NULL,
                 status TEXT NOT NULL,
                 current_step TEXT NOT NULL DEFAULT '',
+                approval_checkpoint TEXT NOT NULL DEFAULT '',
+                orchestrator TEXT NOT NULL DEFAULT 'custom',
+                approval_mode INTEGER NOT NULL DEFAULT 1,
+                rework_count INTEGER NOT NULL DEFAULT 0,
                 final_markdown TEXT NOT NULL DEFAULT '',
                 warnings_json TEXT NOT NULL DEFAULT '[]',
                 error_message TEXT NOT NULL DEFAULT '',
@@ -61,6 +83,10 @@ def init_writing_db() -> None:
                 result_markdown TEXT NOT NULL DEFAULT '',
                 error_message TEXT NOT NULL DEFAULT '',
                 attempt_count INTEGER NOT NULL DEFAULT 0,
+                model_calls INTEGER NOT NULL DEFAULT 0,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                diff_text TEXT NOT NULL DEFAULT '',
+                route_reason TEXT NOT NULL DEFAULT '',
                 started_at TEXT NOT NULL DEFAULT '',
                 completed_at TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (project_id, step_id),
@@ -70,6 +96,87 @@ def init_writing_db() -> None:
             """
         )
         connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS writing_approvals (
+                approval_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                checkpoint TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                decision_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                decided_at TEXT NOT NULL DEFAULT '',
+                FOREIGN KEY (project_id) REFERENCES writing_projects(project_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS writing_user_evidence (
+                project_id TEXT NOT NULL,
+                evidence_id TEXT NOT NULL,
+                checkpoint TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (project_id, evidence_id),
+                FOREIGN KEY (project_id) REFERENCES writing_projects(project_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS writing_route_events (
+                event_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                rework_round INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                route_to TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                snapshot_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES writing_projects(project_id)
+                    ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS evaluation_runs (
+                run_id TEXT PRIMARY KEY,
+                orchestrator TEXT NOT NULL,
+                baseline TEXT NOT NULL,
+                status TEXT NOT NULL,
+                cases_json TEXT NOT NULL DEFAULT '[]',
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                error_message TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                completed_at TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+
+        # Upgrade databases created by v0.1 without losing local projects.
+        project_columns = {
+            "approval_checkpoint": "TEXT NOT NULL DEFAULT ''",
+            "orchestrator": "TEXT NOT NULL DEFAULT 'custom'",
+            "approval_mode": "INTEGER NOT NULL DEFAULT 1",
+            "rework_count": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for name, declaration in project_columns.items():
+            _ensure_column(connection, "writing_projects", name, declaration)
+        step_columns = {
+            "model_calls": "INTEGER NOT NULL DEFAULT 0",
+            "duration_ms": "INTEGER NOT NULL DEFAULT 0",
+            "diff_text": "TEXT NOT NULL DEFAULT ''",
+            "route_reason": "TEXT NOT NULL DEFAULT ''",
+        }
+        for name, declaration in step_columns.items():
+            _ensure_column(connection, "writing_steps", name, declaration)
+
+        connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_writing_projects_updated "
             "ON writing_projects(updated_at DESC)"
         )
@@ -77,9 +184,18 @@ def init_writing_db() -> None:
             "CREATE INDEX IF NOT EXISTS idx_writing_steps_project_order "
             "ON writing_steps(project_id, step_order)"
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_writing_approvals_project "
+            "ON writing_approvals(project_id, sequence)"
+        )
 
 
-def create_project(request_payload: dict[str, Any]) -> str:
+def create_project(
+    request_payload: dict[str, Any],
+    *,
+    approval_mode: bool = True,
+    orchestrator: str = "custom",
+) -> str:
     init_writing_db()
     project_id = uuid.uuid4().hex
     now = utc_now_iso()
@@ -87,14 +203,17 @@ def create_project(request_payload: dict[str, Any]) -> str:
         connection.execute(
             """
             INSERT INTO writing_projects (
-                project_id, topic, request_json, status, created_at, updated_at
+                project_id, topic, request_json, status, orchestrator,
+                approval_mode, created_at, updated_at
             )
-            VALUES (?, ?, ?, 'pending', ?, ?)
+            VALUES (?, ?, ?, 'pending', ?, ?, ?, ?)
             """,
             (
                 project_id,
                 str(request_payload.get("topic", "")).strip(),
                 _json_dump(request_payload),
+                orchestrator,
+                int(approval_mode),
                 now,
                 now,
             ),
@@ -105,12 +224,19 @@ def create_project(request_payload: dict[str, Any]) -> str:
 def _decode_project(row: dict[str, Any]) -> dict[str, Any]:
     row["request"] = _json_load(row.pop("request_json", ""), {})
     row["warnings"] = _json_load(row.pop("warnings_json", ""), [])
+    row["approval_mode"] = bool(row.get("approval_mode", 1))
     return row
 
 
 def _decode_step(row: dict[str, Any]) -> dict[str, Any]:
     row["input"] = _json_load(row.pop("input_json", ""), {})
     row["output"] = _json_load(row.pop("output_json", ""), {})
+    return row
+
+
+def _decode_approval(row: dict[str, Any]) -> dict[str, Any]:
+    row["payload"] = _json_load(row.pop("payload_json", ""), {})
+    row["decision"] = _json_load(row.pop("decision_json", ""), {})
     return row
 
 
@@ -136,10 +262,16 @@ def list_projects() -> list[dict[str, Any]]:
 def delete_project(project_id: str) -> bool:
     init_writing_db()
     with get_connection() as connection:
-        connection.execute(
-            "DELETE FROM writing_steps WHERE project_id = ?",
-            (project_id,),
-        )
+        for table in (
+            "writing_steps",
+            "writing_approvals",
+            "writing_user_evidence",
+            "writing_route_events",
+        ):
+            connection.execute(
+                f"DELETE FROM {table} WHERE project_id = ?",
+                (project_id,),
+            )
         cursor = connection.execute(
             "DELETE FROM writing_projects WHERE project_id = ?",
             (project_id,),
@@ -152,6 +284,8 @@ def update_project(
     *,
     status: str,
     current_step: str = "",
+    approval_checkpoint: str | None = None,
+    rework_count: int | None = None,
     final_markdown: str | None = None,
     warnings: list[str] | None = None,
     error_message: str = "",
@@ -166,12 +300,16 @@ def update_project(
         "updated_at = ?",
     ]
     values: list[Any] = [status, current_step, error_message, utc_now_iso()]
-    if final_markdown is not None:
-        assignments.append("final_markdown = ?")
-        values.append(final_markdown)
-    if warnings is not None:
-        assignments.append("warnings_json = ?")
-        values.append(_json_dump(warnings))
+    optional = {
+        "approval_checkpoint": approval_checkpoint,
+        "rework_count": rework_count,
+        "final_markdown": final_markdown,
+        "warnings_json": _json_dump(warnings) if warnings is not None else None,
+    }
+    for column, value in optional.items():
+        if value is not None:
+            assignments.append(f"{column} = ?")
+            values.append(value)
     values.append(project_id)
     with get_connection() as connection:
         cursor = connection.execute(
@@ -190,17 +328,19 @@ def start_step(
     step_order: int,
     agent_id: str,
     input_payload: dict[str, Any],
-) -> None:
+    route_reason: str = "",
+) -> dict[str, Any] | None:
     init_writing_db()
+    previous = get_step(project_id, step_id)
     now = utc_now_iso()
     with get_connection() as connection:
         connection.execute(
             """
             INSERT INTO writing_steps (
                 project_id, step_id, step_order, agent_id, status, input_json,
-                attempt_count, started_at
+                attempt_count, route_reason, started_at
             )
-            VALUES (?, ?, ?, ?, 'running', ?, 1, ?)
+            VALUES (?, ?, ?, ?, 'running', ?, 1, ?, ?)
             ON CONFLICT(project_id, step_id) DO UPDATE SET
                 step_order = excluded.step_order,
                 agent_id = excluded.agent_id,
@@ -209,6 +349,10 @@ def start_step(
                 output_json = '{}',
                 result_markdown = '',
                 error_message = '',
+                model_calls = 0,
+                duration_ms = 0,
+                diff_text = '',
+                route_reason = excluded.route_reason,
                 attempt_count = writing_steps.attempt_count + 1,
                 started_at = excluded.started_at,
                 completed_at = ''
@@ -219,9 +363,11 @@ def start_step(
                 step_order,
                 agent_id,
                 _json_dump(input_payload),
+                route_reason,
                 now,
             ),
         )
+    return previous
 
 
 def complete_step(
@@ -230,18 +376,25 @@ def complete_step(
     step_id: str,
     output_payload: dict[str, Any],
     result_markdown: str,
+    model_calls: int = 0,
+    duration_ms: int = 0,
+    diff_text: str = "",
 ) -> None:
     with get_connection() as connection:
         cursor = connection.execute(
             """
             UPDATE writing_steps
             SET status = 'completed', output_json = ?, result_markdown = ?,
+                model_calls = ?, duration_ms = ?, diff_text = ?,
                 error_message = '', completed_at = ?
             WHERE project_id = ? AND step_id = ?
             """,
             (
                 _json_dump(output_payload),
                 result_markdown,
+                model_calls,
+                duration_ms,
+                diff_text,
                 utc_now_iso(),
                 project_id,
                 step_id,
@@ -251,15 +404,42 @@ def complete_step(
         raise ValueError("写作步骤不存在。")
 
 
-def fail_step(project_id: str, *, step_id: str, error_message: str) -> None:
+def fail_step(
+    project_id: str,
+    *,
+    step_id: str,
+    error_message: str,
+    model_calls: int = 0,
+    duration_ms: int = 0,
+) -> None:
     with get_connection() as connection:
         connection.execute(
             """
             UPDATE writing_steps
-            SET status = 'failed', error_message = ?, completed_at = ?
+            SET status = 'failed', error_message = ?, model_calls = ?,
+                duration_ms = ?, completed_at = ?
             WHERE project_id = ? AND step_id = ?
             """,
-            (error_message, utc_now_iso(), project_id, step_id),
+            (
+                error_message,
+                model_calls,
+                duration_ms,
+                utc_now_iso(),
+                project_id,
+                step_id,
+            ),
+        )
+
+
+def reset_steps_from(project_id: str, minimum_order: int) -> None:
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE writing_steps
+            SET status = 'pending', error_message = ''
+            WHERE project_id = ? AND step_order >= ?
+            """,
+            (project_id, minimum_order),
         )
 
 
@@ -288,3 +468,283 @@ def list_steps(project_id: str) -> list[dict[str, Any]]:
             (project_id,),
         ).fetchall()
     return [_decode_step(dict(row)) for row in rows]
+
+
+def create_approval(
+    project_id: str,
+    *,
+    checkpoint: str,
+    payload: dict[str, Any],
+) -> dict[str, Any]:
+    init_writing_db()
+    pending = get_pending_approval(project_id)
+    if pending and pending["checkpoint"] == checkpoint:
+        return pending
+    with get_connection() as connection:
+        sequence = connection.execute(
+            """
+            SELECT COALESCE(MAX(sequence), 0) + 1
+            FROM writing_approvals WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()[0]
+        approval_id = uuid.uuid4().hex
+        connection.execute(
+            """
+            INSERT INTO writing_approvals (
+                approval_id, project_id, checkpoint, sequence, status,
+                payload_json, created_at
+            )
+            VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """,
+            (
+                approval_id,
+                project_id,
+                checkpoint,
+                sequence,
+                _json_dump(payload),
+                utc_now_iso(),
+            ),
+        )
+    return get_approval(approval_id)
+
+
+def get_approval(approval_id: str) -> dict[str, Any] | None:
+    init_writing_db()
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM writing_approvals WHERE approval_id = ?",
+            (approval_id,),
+        ).fetchone()
+    return _decode_approval(dict(row)) if row else None
+
+
+def get_pending_approval(project_id: str) -> dict[str, Any] | None:
+    init_writing_db()
+    with get_connection() as connection:
+        row = connection.execute(
+            """
+            SELECT * FROM writing_approvals
+            WHERE project_id = ? AND status = 'pending'
+            ORDER BY sequence DESC LIMIT 1
+            """,
+            (project_id,),
+        ).fetchone()
+    return _decode_approval(dict(row)) if row else None
+
+
+def list_approvals(project_id: str) -> list[dict[str, Any]]:
+    init_writing_db()
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM writing_approvals
+            WHERE project_id = ? ORDER BY sequence
+            """,
+            (project_id,),
+        ).fetchall()
+    return [_decode_approval(dict(row)) for row in rows]
+
+
+def decide_approval(
+    approval_id: str,
+    *,
+    status: str,
+    decision: dict[str, Any],
+) -> None:
+    if status not in {"approved", "edited", "rejected"}:
+        raise ValueError("无效审批状态。")
+    with get_connection() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE writing_approvals
+            SET status = ?, decision_json = ?, decided_at = ?
+            WHERE approval_id = ? AND status = 'pending'
+            """,
+            (status, _json_dump(decision), utc_now_iso(), approval_id),
+        )
+    if cursor.rowcount == 0:
+        raise ValueError("审批不存在或已经处理。")
+
+
+def add_user_evidence(
+    project_id: str,
+    *,
+    checkpoint: str,
+    texts: list[str],
+) -> list[dict[str, Any]]:
+    init_writing_db()
+    normalized = [text.strip() for text in texts if text.strip()]
+    if not normalized:
+        return []
+    with get_connection() as connection:
+        existing_count = connection.execute(
+            "SELECT COUNT(*) FROM writing_user_evidence WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()[0]
+        for offset, text in enumerate(normalized, start=1):
+            evidence_id = f"U{existing_count + offset}"
+            connection.execute(
+                """
+                INSERT INTO writing_user_evidence (
+                    project_id, evidence_id, checkpoint, text, created_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (project_id, evidence_id, checkpoint, text, utc_now_iso()),
+            )
+    return list_user_evidence(project_id)[-len(normalized) :]
+
+
+def list_user_evidence(project_id: str) -> list[dict[str, Any]]:
+    init_writing_db()
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT evidence_id, text, checkpoint, created_at
+            FROM writing_user_evidence
+            WHERE project_id = ?
+            ORDER BY CAST(SUBSTR(evidence_id, 2) AS INTEGER)
+            """,
+            (project_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def add_route_event(
+    project_id: str,
+    *,
+    rework_round: int,
+    category: str,
+    route_to: str,
+    reason: str,
+    snapshot: dict[str, Any],
+) -> None:
+    init_writing_db()
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO writing_route_events (
+                event_id, project_id, rework_round, category, route_to,
+                reason, snapshot_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uuid.uuid4().hex,
+                project_id,
+                rework_round,
+                category,
+                route_to,
+                reason,
+                _json_dump(snapshot),
+                utc_now_iso(),
+            ),
+        )
+
+
+def list_route_events(project_id: str) -> list[dict[str, Any]]:
+    init_writing_db()
+    with get_connection() as connection:
+        rows = connection.execute(
+            """
+            SELECT * FROM writing_route_events
+            WHERE project_id = ? ORDER BY rework_round, created_at
+            """,
+            (project_id,),
+        ).fetchall()
+    result = []
+    for raw in rows:
+        item = dict(raw)
+        item["snapshot"] = _json_load(item.pop("snapshot_json", ""), {})
+        result.append(item)
+    return result
+
+
+def project_metrics(project_id: str) -> dict[str, Any]:
+    init_writing_db()
+    with get_connection() as connection:
+        step_metrics = connection.execute(
+            """
+            SELECT COALESCE(SUM(model_calls), 0),
+                   COALESCE(SUM(duration_ms), 0),
+                   SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END)
+            FROM writing_steps WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+        human_interventions = connection.execute(
+            """
+            SELECT COUNT(*) FROM writing_approvals
+            WHERE project_id = ? AND status != 'pending'
+            """,
+            (project_id,),
+        ).fetchone()[0]
+    return {
+        "model_calls": int(step_metrics[0] or 0),
+        "duration_ms": int(step_metrics[1] or 0),
+        "failed_steps": int(step_metrics[2] or 0),
+        "human_interventions": int(human_interventions),
+    }
+
+
+def create_evaluation_run(
+    *,
+    orchestrator: str,
+    baseline: str,
+) -> str:
+    init_writing_db()
+    run_id = uuid.uuid4().hex
+    with get_connection() as connection:
+        connection.execute(
+            """
+            INSERT INTO evaluation_runs (
+                run_id, orchestrator, baseline, status, created_at
+            )
+            VALUES (?, ?, ?, 'running', ?)
+            """,
+            (run_id, orchestrator, baseline, utc_now_iso()),
+        )
+    return run_id
+
+
+def complete_evaluation_run(
+    run_id: str,
+    *,
+    status: str,
+    cases: list[dict[str, Any]],
+    metrics: dict[str, Any],
+    error_message: str = "",
+) -> None:
+    with get_connection() as connection:
+        connection.execute(
+            """
+            UPDATE evaluation_runs
+            SET status = ?, cases_json = ?, metrics_json = ?,
+                error_message = ?, completed_at = ?
+            WHERE run_id = ?
+            """,
+            (
+                status,
+                _json_dump(cases),
+                _json_dump(metrics),
+                error_message,
+                utc_now_iso(),
+                run_id,
+            ),
+        )
+
+
+def list_evaluation_runs() -> list[dict[str, Any]]:
+    init_writing_db()
+    with get_connection() as connection:
+        rows = connection.execute(
+            "SELECT * FROM evaluation_runs ORDER BY created_at DESC"
+        ).fetchall()
+    result = []
+    for raw in rows:
+        item = dict(raw)
+        item["cases"] = _json_load(item.pop("cases_json", ""), [])
+        item["metrics"] = _json_load(item.pop("metrics_json", ""), {})
+        result.append(item)
+    return result

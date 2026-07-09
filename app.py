@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import streamlit as st
 
 from src import metadata_db
@@ -13,6 +15,7 @@ from src.rag_service import (
 )
 from src.vector_store import vector_count
 from src.writing_agents import (
+    ApprovalDecision,
     ArticleRequest,
     create_writing_project,
     delete_writing_project,
@@ -20,8 +23,14 @@ from src.writing_agents import (
     get_agent_definition,
     list_writing_projects,
     retry_writing_project,
-    run_writing_project,
 )
+from src.writing_agents.evaluation import (
+    list_evaluation_cases,
+    portfolio_metrics,
+    run_contract_evaluation,
+)
+from src.writing_agents.orchestrators import get_orchestrator
+from src.writing_agents.project_db import list_evaluation_runs
 
 
 st.set_page_config(page_title="本地 RAG 资料库", layout="wide")
@@ -271,6 +280,9 @@ def _writing_status_label(status: str) -> str:
         "running": "执行中/已中断",
         "completed": "已完成",
         "completed_with_warnings": "已完成（有警告）",
+        "waiting_plan_approval": "等待写作计划审批",
+        "waiting_profile_approval": "等待人物档案审批",
+        "waiting_manual_intervention": "等待人工处理",
         "failed": "失败",
     }.get(status, status)
 
@@ -294,7 +306,10 @@ def _run_project_with_status(project_id: str, *, retry: bool = False) -> None:
                     progress_callback=on_progress,
                 )
             else:
-                result = run_writing_project(
+                project = get_writing_project(project_id)
+                if project is None:
+                    raise ValueError("写作项目不存在。")
+                result = get_orchestrator(project["orchestrator"]).start(
                     project_id,
                     progress_callback=on_progress,
                 )
@@ -309,10 +324,83 @@ def _run_project_with_status(project_id: str, *, retry: bool = False) -> None:
             expanded=result.status != "completed",
         )
         st.session_state["selected_writing_project"] = project_id
-        if result.status == "completed":
+        if result.status.startswith("waiting_"):
+            st.info("流程已安全暂停，请在项目详情中完成审批。")
+        elif result.status == "completed":
             st.success("人物文章已经完成并保存。")
         else:
             st.warning("人物文章已经生成，但存在资料或引用警告。")
+
+
+def _render_approval(project: dict) -> None:
+    pending = project.get("pending_approval")
+    if not pending:
+        return
+    checkpoint_labels = {
+        "plan": "写作计划",
+        "profiles": "人物档案",
+        "manual_intervention": "人工处理",
+    }
+    checkpoint = pending["checkpoint"]
+    st.markdown(f"### 审批：{checkpoint_labels.get(checkpoint, checkpoint)}")
+    st.caption("批准后继续；编辑会替换当前结构化结果；驳回会重新执行相关步骤。")
+    with st.form(f"approval_form_{pending['approval_id']}"):
+        action_label = st.radio(
+            "审批决定",
+            ["批准", "编辑后批准", "驳回重做"],
+            horizontal=True,
+        )
+        edited_json = st.text_area(
+            "结构化结果（JSON）",
+            value=json.dumps(
+                pending["payload"],
+                ensure_ascii=False,
+                indent=2,
+            ),
+            height=360,
+            disabled=action_label != "编辑后批准",
+        )
+        user_evidence_raw = st.text_area(
+            "人工补充证据（可选，每行一条）",
+            placeholder="这些内容会保存为 [U1]、[U2]，不会冒充本地资料。",
+        )
+        feedback = st.text_area(
+            "审批意见",
+            placeholder="驳回时请说明需要重新处理的问题。",
+        )
+        submitted = st.form_submit_button(
+            "提交审批并继续",
+            type="primary",
+            width="stretch",
+        )
+    if not submitted:
+        return
+    try:
+        action_map = {
+            "批准": "approve",
+            "编辑后批准": "edit",
+            "驳回重做": "reject",
+        }
+        patches = json.loads(edited_json) if action_label == "编辑后批准" else {}
+        evidence = [
+            line.strip()
+            for line in user_evidence_raw.splitlines()
+            if line.strip()
+        ]
+        decision = ApprovalDecision(
+            action=action_map[action_label],
+            checkpoint=checkpoint,
+            patches=patches,
+            user_evidence=evidence,
+            feedback=feedback,
+        )
+        orchestrator = get_orchestrator(project["orchestrator"])
+        with st.status("正在恢复工作流…", expanded=True):
+            orchestrator.resume(project["project_id"], decision)
+        st.success("审批已保存，工作流已继续。")
+        st.rerun()
+    except Exception as exc:
+        st.error(f"审批失败：{exc}")
 
 
 def _render_writing_project_detail(project_id: str) -> None:
@@ -354,6 +442,20 @@ def _render_writing_project_detail(project_id: str) -> None:
         )
     for warning in project["warnings"]:
         st.warning(warning)
+    _render_approval(project)
+
+    metrics = project.get("metrics", {})
+    metric_cols = st.columns(4)
+    metric_cols[0].metric("模型调用", metrics.get("model_calls", 0))
+    metric_cols[1].metric(
+        "累计耗时",
+        f"{metrics.get('duration_ms', 0) / 1000:.1f}s",
+    )
+    metric_cols[2].metric(
+        "人工干预",
+        metrics.get("human_interventions", 0),
+    )
+    metric_cols[3].metric("返工轮数", project.get("rework_count", 0))
 
     if project["steps"]:
         st.markdown("#### Agent 执行记录")
@@ -363,6 +465,8 @@ def _render_writing_project_detail(project_id: str) -> None:
                 "Agent": get_agent_definition(step["agent_id"]).name,
                 "状态": _writing_status_label(step["status"]),
                 "尝试次数": step["attempt_count"],
+                "模型调用": step.get("model_calls", 0),
+                "耗时(ms)": step.get("duration_ms", 0),
                 "错误": step["error_message"],
             }
             for step in project["steps"]
@@ -377,10 +481,33 @@ def _render_writing_project_detail(project_id: str) -> None:
             with st.expander(label):
                 if step["result_markdown"]:
                     st.markdown(step["result_markdown"])
+                    if step.get("route_reason"):
+                        st.caption(f"返工原因：{step['route_reason']}")
+                    if step.get("diff_text"):
+                        st.code(step["diff_text"], language="diff")
                 elif step["error_message"]:
                     st.error(step["error_message"])
                 else:
                     st.caption("该步骤尚未产生输出。")
+
+    if project.get("route_events"):
+        st.markdown("#### 返工路由")
+        st.dataframe(
+            [
+                {
+                    "轮次": item["rework_round"],
+                    "问题类型": item["category"],
+                    "目标 Agent": item["route_to"],
+                    "原因": item["reason"],
+                }
+                for item in project["route_events"]
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+    if project.get("user_evidence"):
+        st.markdown("#### 人工补充证据")
+        st.dataframe(project["user_evidence"], hide_index=True, width="stretch")
 
     if project["final_markdown"]:
         st.markdown("### 最终人物文章")
@@ -449,6 +576,15 @@ def render_agents_tab() -> None:
             height=90,
             placeholder="例如：重点写关键转折，资料没有说明的动机不要推测。",
         )
+        orchestrator_label = st.selectbox(
+            "编排模式",
+            [
+                "自研多 Agent",
+                "LangGraph 多 Agent",
+                "单 Agent 基线",
+            ],
+            help="三种模式共享资料、项目记录和评测指标。",
+        )
         disabled_reason = ""
         if not settings.has_api_key:
             disabled_reason = "缺少 Qwen API Key"
@@ -475,7 +611,17 @@ def render_agents_tab() -> None:
                 selected_doc_ids=selected_docs,
                 notes=notes,
             )
-            project_id = create_writing_project(request)
+            orchestrator_map = {
+                "自研多 Agent": "custom",
+                "LangGraph 多 Agent": "langgraph",
+                "单 Agent 基线": "single_agent",
+            }
+            orchestrator_name = orchestrator_map[orchestrator_label]
+            project_id = create_writing_project(
+                request,
+                approval_mode=orchestrator_name != "single_agent",
+                orchestrator=orchestrator_name,
+            )
             st.session_state["selected_writing_project"] = project_id
             _run_project_with_status(project_id)
         except Exception as exc:
@@ -511,13 +657,58 @@ def render_agents_tab() -> None:
     _render_writing_project_detail(selected_project)
 
 
+def render_evaluation_tab() -> None:
+    st.subheader("多 Agent 评测与对照")
+    st.caption("固定案例验证关键协作契约；项目指标用于比较自研、LangGraph 和单 Agent。")
+    cases = list_evaluation_cases()
+    st.markdown("### 固定评测案例")
+    st.dataframe(cases, hide_index=True, width="stretch")
+    if st.button("运行离线契约评测", type="primary", width="stretch"):
+        result = run_contract_evaluation()
+        st.success(
+            f"评测完成：{result['metrics']['passed']}/"
+            f"{result['metrics']['total']} 通过。"
+        )
+
+    detailed_projects = [
+        get_writing_project(item["project_id"])
+        for item in list_writing_projects()
+    ]
+    detailed_projects = [item for item in detailed_projects if item]
+    metrics = portfolio_metrics(detailed_projects)
+    st.markdown("### 编排器对照")
+    if metrics:
+        st.dataframe(metrics, hide_index=True, width="stretch")
+    else:
+        st.info("完成至少一个写作项目后显示对照指标。")
+    runs = list_evaluation_runs()
+    if runs:
+        st.markdown("### 评测历史")
+        st.dataframe(
+            [
+                {
+                    "运行ID": item["run_id"],
+                    "编排器": item["orchestrator"],
+                    "状态": item["status"],
+                    "通过率": item["metrics"].get("pass_rate", 0),
+                    "时间": item["created_at"],
+                }
+                for item in runs
+            ],
+            hide_index=True,
+            width="stretch",
+        )
+
+
 def main() -> None:
     metadata_db.init_db()
     render_sidebar()
     st.title("本地 RAG 资料库")
     st.caption("上传本地资料，构建向量库，然后基于资料检索和回答。")
 
-    upload_tab, documents_tab, search_tab, agents_tab = st.tabs(["上传", "资料", "检索问答", "写作 Agent"])
+    upload_tab, documents_tab, search_tab, agents_tab, evaluation_tab = st.tabs(
+        ["上传", "资料", "检索问答", "写作 Agent", "评测"]
+    )
     with upload_tab:
         render_upload_tab()
     with documents_tab:
@@ -526,6 +717,8 @@ def main() -> None:
         render_search_tab()
     with agents_tab:
         render_agents_tab()
+    with evaluation_tab:
+        render_evaluation_tab()
 
 
 if __name__ == "__main__":

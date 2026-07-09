@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any, Literal
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class ReviewIssue:
     category: str
     message: str
     suggested_fix: str
+    route_to: str = "writer"
 
 
 @dataclass(frozen=True)
@@ -111,3 +113,37 @@ class WorkflowBlueprint:
     request: ArticleRequest
     steps: list[WorkflowStep]
     agent_ids: list[str]
+
+
+@dataclass(frozen=True)
+class UserEvidence:
+    evidence_id: str
+    text: str
+    checkpoint: str
+    created_at: str = ""
+
+
+@dataclass(frozen=True)
+class ApprovalDecision:
+    action: Literal["approve", "edit", "reject"]
+    checkpoint: Literal[
+        "plan",
+        "profiles",
+        "manual_intervention",
+    ]
+    patches: dict[str, Any] = field(default_factory=dict)
+    user_evidence: list[str] = field(default_factory=list)
+    feedback: str = ""
+
+
+@dataclass(frozen=True)
+class WorkflowState:
+    project_id: str
+    status: str
+    current_step: str
+    approval_checkpoint: str = ""
+    rework_count: int = 0
+    orchestrator: str = "custom"
+    warnings: list[str] = field(default_factory=list)
+    error_message: str = ""
+    metrics: dict[str, Any] = field(default_factory=dict)

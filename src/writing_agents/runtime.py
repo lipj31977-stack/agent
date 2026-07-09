@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
+from difflib import unified_diff
 from typing import Any, Callable
 
 from src import metadata_db
@@ -14,6 +17,7 @@ from . import project_db
 from .definitions import get_agent_definition
 from .schemas import (
     ArticleRequest,
+    ApprovalDecision,
     CharacterProfile,
     DraftArticle,
     OutlineSection,
@@ -21,12 +25,40 @@ from .schemas import (
     ReviewIssue,
     ReviewReport,
     SourceSnippet,
+    UserEvidence,
+    WorkflowState,
     WritingPlan,
 )
 
 
 ProgressCallback = Callable[[str, str, str], None]
-_CITATION_PATTERN = re.compile(r"\[(S\d+)\]", re.IGNORECASE)
+_CITATION_PATTERN = re.compile(r"\[((?:S|U)\d+)\]", re.IGNORECASE)
+_REVIEW_CATEGORIES = {"research", "character", "writing", "citation"}
+_ROUTE_BY_CATEGORY = {
+    "research": "researcher",
+    "character": "character_curator",
+    "writing": "writer",
+    "citation": "writer",
+}
+MAX_REWORK_ROUNDS = 2
+
+
+@dataclass
+class _StepTelemetry:
+    model_calls: int = 0
+
+
+_CURRENT_TELEMETRY: ContextVar[_StepTelemetry | None] = ContextVar(
+    "writing_step_telemetry",
+    default=None,
+)
+
+
+def _generate_json(**kwargs: Any) -> dict[str, Any]:
+    telemetry = _CURRENT_TELEMETRY.get()
+    if telemetry is not None:
+        telemetry.model_calls += 1
+    return generate_json(**kwargs)
 
 
 @dataclass(frozen=True)
@@ -42,6 +74,10 @@ class AgentRunRecord:
     result_markdown: str
     error_message: str = ""
     attempt_count: int = 0
+    model_calls: int = 0
+    duration_ms: int = 0
+    diff_text: str = ""
+    route_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -344,13 +380,20 @@ def _character_profile_from_dict(data: dict[str, Any]) -> CharacterProfile:
     )
 
 
-def _valid_source_ids(source_catalog: list[SourceSnippet]) -> set[str]:
-    return {source.source_id.upper() for source in source_catalog}
+def _valid_evidence_ids(
+    source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
+) -> set[str]:
+    return {
+        source.source_id.upper() for source in source_catalog
+    } | {
+        evidence.evidence_id.upper() for evidence in (user_evidence or [])
+    }
 
 
 def _normalize_citation_id(value: str) -> str:
     value = value.strip().upper()
-    match = re.fullmatch(r"\[?(S\d+)\]?", value)
+    match = re.fullmatch(r"\[?((?:S|U)\d+)\]?", value)
     return match.group(1) if match else ""
 
 
@@ -358,6 +401,7 @@ def _normalize_draft(
     payload: dict[str, Any],
     plan: WritingPlan,
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> DraftArticle:
     body = _as_text(
         payload.get("body_markdown") or payload.get("body") or payload.get("正文")
@@ -367,7 +411,7 @@ def _normalize_draft(
             f"## {section.title}\n\n{section.purpose}" for section in plan.outline
         )
         body = f"# {_as_text(payload.get('title'), '人物文章初稿')}\n\n{sections}"
-    valid_ids = _valid_source_ids(source_catalog)
+    valid_ids = _valid_evidence_ids(source_catalog, user_evidence)
     explicit_ids = {
         citation_id
         for citation_id in (
@@ -408,8 +452,9 @@ def _draft_from_dict(data: dict[str, Any]) -> DraftArticle:
 def _unknown_citations(
     draft: DraftArticle,
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> list[str]:
-    valid_ids = _valid_source_ids(source_catalog)
+    valid_ids = _valid_evidence_ids(source_catalog, user_evidence)
     used_ids = {
         match.group(1).upper()
         for match in _CITATION_PATTERN.finditer(draft.body_markdown)
@@ -421,20 +466,28 @@ def _normalize_review(
     payload: dict[str, Any],
     draft: DraftArticle,
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> ReviewReport:
     issues: list[ReviewIssue] = []
     for item in _as_list(payload.get("issues") or payload.get("问题")):
         if isinstance(item, dict):
+            category = _as_text(
+                item.get("category") or item.get("类别"),
+                "writing",
+            ).lower()
+            if category not in _REVIEW_CATEGORIES:
+                category = "writing"
+            route_to = _as_text(
+                item.get("route_to"),
+                _ROUTE_BY_CATEGORY[category],
+            )
             issues.append(
                 ReviewIssue(
                     severity=_as_text(
                         item.get("severity") or item.get("严重程度"),
                         "medium",
                     ),
-                    category=_as_text(
-                        item.get("category") or item.get("类别"),
-                        "quality",
-                    ),
+                    category=category,
                     message=_as_text(
                         item.get("message") or item.get("问题描述"),
                         "需要补充说明。",
@@ -443,15 +496,17 @@ def _normalize_review(
                         item.get("suggested_fix") or item.get("修改建议"),
                         "根据现有资料补充或收紧表述。",
                     ),
+                    route_to=route_to,
                 )
             )
         elif _as_text(item):
             issues.append(
                 ReviewIssue(
                     severity="medium",
-                    category="quality",
+                    category="writing",
                     message=_as_text(item),
                     suggested_fix="根据问题调整文章，但不得新增无来源事实。",
+                    route_to="writer",
                 )
             )
 
@@ -462,9 +517,10 @@ def _normalize_review(
                 category="citation",
                 message="草稿没有有效的来源编号。",
                 suggested_fix="在有资料依据的结论后加入有效的 [S编号]。",
+                route_to="writer",
             )
         )
-    unknown = _unknown_citations(draft, source_catalog)
+    unknown = _unknown_citations(draft, source_catalog, user_evidence)
     if unknown:
         issues.append(
             ReviewIssue(
@@ -472,6 +528,7 @@ def _normalize_review(
                 category="citation",
                 message=f"草稿包含未知来源编号：{', '.join(unknown)}。",
                 suggested_fix="删除未知编号或改为来源目录中存在的编号。",
+                route_to="writer",
             )
         )
 
@@ -500,6 +557,13 @@ def _review_from_dict(data: dict[str, Any]) -> ReviewReport:
                 category=_as_text(item.get("category")),
                 message=_as_text(item.get("message")),
                 suggested_fix=_as_text(item.get("suggested_fix")),
+                route_to=_as_text(
+                    item.get("route_to"),
+                    _ROUTE_BY_CATEGORY.get(
+                        _as_text(item.get("category"), "writing"),
+                        "writer",
+                    ),
+                ),
             )
             for item in _as_list(data.get("issues"))
             if isinstance(item, dict)
@@ -522,9 +586,12 @@ def _request_from_dict(data: dict[str, Any]) -> ArticleRequest:
     )
 
 
-def generate_writing_plan(request: ArticleRequest) -> WritingPlan:
+def generate_writing_plan(
+    request: ArticleRequest,
+    human_feedback: str = "",
+) -> WritingPlan:
     agent = get_agent_definition("chief_editor")
-    payload = generate_json(
+    payload = _generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
             "请根据人物类 ArticleRequest 生成 WritingPlan JSON。\n"
@@ -533,7 +600,8 @@ def generate_writing_plan(request: ArticleRequest) -> WritingPlan:
             "outline 每项包含 title, purpose, key_points。\n"
             "character_targets 至少包含一个从主题中识别出的主要人物；如果用户已经"
             "指定人物，必须保留。不要规划插图。\n\n"
-            f"ArticleRequest:\n{_json(asdict(request))}"
+            f"ArticleRequest:\n{_json(asdict(request))}\n\n"
+            f"Human feedback:\n{human_feedback or '无'}"
         ),
     )
     return _normalize_writing_plan(payload, request)
@@ -565,7 +633,7 @@ def run_research(
                 }
                 for source in sources
             ]
-            payload = generate_json(
+            payload = _generate_json(
                 system_prompt=agent.system_prompt,
                 user_prompt=(
                     "请只基于 contexts 生成 ResearchBrief JSON。\n"
@@ -605,7 +673,7 @@ def generate_character_profile(
     if not sources:
         return _normalize_character_profile(character_name, {}, [])
 
-    payload = generate_json(
+    payload = _generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
             "请只根据 contexts 为指定人物生成 CharacterProfile JSON。\n"
@@ -626,25 +694,27 @@ def generate_draft(
     research_briefs: list[ResearchBrief],
     character_profiles: list[CharacterProfile],
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> DraftArticle:
     agent = get_agent_definition("writer")
-    payload = generate_json(
+    payload = _generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
             "请生成 DraftArticle JSON，字段必须包含 title, summary, "
             "body_markdown, citations。\n"
             "正文必须是 Markdown，围绕人物展开，尽量达到目标字数。所有具体事实只能"
             "来自 ResearchBrief 和 CharacterProfile，并在相关句子后使用来源目录中"
-            "存在的 [S编号]。资料不足的部分明确说明，禁止使用模型常识补全。"
-            "citations 只列实际使用的 S 编号。\n\n"
+            "存在的 [S编号]，人工补充事实使用 [U编号]。资料不足的部分明确说明，"
+            "禁止使用模型常识补全。citations 只列实际使用的 S/U 编号。\n\n"
             f"ArticleRequest:\n{_json(asdict(request))}\n\n"
             f"WritingPlan:\n{_json(asdict(plan))}\n\n"
             f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
             f"CharacterProfile[]:\n{_json([asdict(item) for item in character_profiles])}\n\n"
-            f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}"
+            f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}\n\n"
+            f"UserEvidence:\n{_json([asdict(item) for item in (user_evidence or [])])}"
         ),
     )
-    return _normalize_draft(payload, plan, source_catalog)
+    return _normalize_draft(payload, plan, source_catalog, user_evidence)
 
 
 def review_draft(
@@ -654,15 +724,18 @@ def review_draft(
     character_profiles: list[CharacterProfile],
     source_catalog: list[SourceSnippet],
     draft: DraftArticle,
+    user_evidence: list[UserEvidence] | None = None,
 ) -> ReviewReport:
     agent = get_agent_definition("reviewer")
-    payload = generate_json(
+    payload = _generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
             "请审核人物 DraftArticle，输出 ReviewReport JSON。\n"
             "字段必须包含 overall_score, issues, missing_sources, "
             "revision_instructions；issues 每项包含 severity, category, message, "
-            "suggested_fix。\n"
+            "suggested_fix, route_to。category 只能是 research、character、"
+            "writing、citation，route_to 分别指向 researcher、character_curator "
+            "或 writer。\n"
             "检查人物身份和时间线一致性、事实是否有来源、引用编号是否合法、文章结构、"
             "目标字数和用户要求。不要建议加入来源目录之外的新事实。\n\n"
             f"ArticleRequest:\n{_json(asdict(request))}\n\n"
@@ -670,10 +743,11 @@ def review_draft(
             f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
             f"CharacterProfile[]:\n{_json([asdict(item) for item in character_profiles])}\n\n"
             f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}\n\n"
+            f"UserEvidence:\n{_json([asdict(item) for item in (user_evidence or [])])}\n\n"
             f"DraftArticle:\n{_json(asdict(draft))}"
         ),
     )
-    return _normalize_review(payload, draft, source_catalog)
+    return _normalize_review(payload, draft, source_catalog, user_evidence)
 
 
 def revise_draft(
@@ -684,25 +758,27 @@ def revise_draft(
     research_briefs: list[ResearchBrief],
     character_profiles: list[CharacterProfile],
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> DraftArticle:
     agent = get_agent_definition("writer")
-    payload = generate_json(
+    payload = _generate_json(
         system_prompt=agent.system_prompt,
         user_prompt=(
             "请根据 ReviewReport 修订人物文章，输出新的 DraftArticle JSON。\n"
             "字段必须包含 title, summary, body_markdown, citations。逐条处理审核意见，"
-            "只能使用 SourceCatalog 中的 [S编号]；不得新增没有来源的事实，也不得使用"
-            "不存在的来源编号。\n\n"
+            "只能使用 SourceCatalog 中的 [S编号] 或 UserEvidence 中的 [U编号]；"
+            "不得新增没有来源的事实，也不得使用不存在的来源编号。\n\n"
             f"ArticleRequest:\n{_json(asdict(request))}\n\n"
             f"WritingPlan:\n{_json(asdict(plan))}\n\n"
             f"ResearchBrief[]:\n{_json([asdict(item) for item in research_briefs])}\n\n"
             f"CharacterProfile[]:\n{_json([asdict(item) for item in character_profiles])}\n\n"
             f"SourceCatalog:\n{_json([asdict(item) for item in source_catalog])}\n\n"
+            f"UserEvidence:\n{_json([asdict(item) for item in (user_evidence or [])])}\n\n"
             f"Original DraftArticle:\n{_json(asdict(draft))}\n\n"
             f"ReviewReport:\n{_json(asdict(review_report))}"
         ),
     )
-    return _normalize_draft(payload, plan, source_catalog)
+    return _normalize_draft(payload, plan, source_catalog, user_evidence)
 
 
 def _execute_step(
@@ -714,6 +790,7 @@ def _execute_step(
     input_payload: dict[str, Any],
     action: Callable[[], tuple[dict[str, Any], str]],
     progress_callback: ProgressCallback | None,
+    route_reason: str = "",
 ) -> dict[str, Any]:
     existing = project_db.get_step(project_id, step_id)
     if existing and existing["status"] == "completed":
@@ -728,26 +805,56 @@ def _execute_step(
         current_step=step_id,
         error_message="",
     )
-    project_db.start_step(
+    previous = project_db.start_step(
         project_id,
         step_id=step_id,
         step_order=step_order,
         agent_id=agent_id,
         input_payload=input_payload,
+        route_reason=route_reason,
     )
     if progress_callback:
         progress_callback(step_id, "running", f"{agent.name}正在执行")
+    telemetry = _StepTelemetry()
+    token = _CURRENT_TELEMETRY.set(telemetry)
+    started = time.perf_counter()
     try:
         output_payload, result_markdown = action()
+        duration_ms = int((time.perf_counter() - started) * 1000)
+        previous_json = (
+            _json(previous["output"]).splitlines()
+            if previous and previous.get("output")
+            else []
+        )
+        current_json = _json(output_payload).splitlines()
+        diff_text = "\n".join(
+            unified_diff(
+                previous_json,
+                current_json,
+                fromfile="before",
+                tofile="after",
+                lineterm="",
+            )
+        )
         project_db.complete_step(
             project_id,
             step_id=step_id,
             output_payload=output_payload,
             result_markdown=result_markdown,
+            model_calls=telemetry.model_calls,
+            duration_ms=duration_ms,
+            diff_text=diff_text,
         )
     except Exception as exc:
+        duration_ms = int((time.perf_counter() - started) * 1000)
         message = str(exc) or exc.__class__.__name__
-        project_db.fail_step(project_id, step_id=step_id, error_message=message)
+        project_db.fail_step(
+            project_id,
+            step_id=step_id,
+            error_message=message,
+            model_calls=telemetry.model_calls,
+            duration_ms=duration_ms,
+        )
         project_db.update_project(
             project_id,
             status="failed",
@@ -757,6 +864,8 @@ def _execute_step(
         if progress_callback:
             progress_callback(step_id, "failed", message)
         raise
+    finally:
+        _CURRENT_TELEMETRY.reset(token)
     if progress_callback:
         progress_callback(step_id, "completed", f"{agent.name}已完成")
     return output_payload
@@ -785,12 +894,23 @@ def _preflight_project(project_id: str, request: ArticleRequest) -> None:
         raise
 
 
-def create_writing_project(request: ArticleRequest) -> str:
+def create_writing_project(
+    request: ArticleRequest,
+    *,
+    approval_mode: bool = True,
+    orchestrator: str = "custom",
+) -> str:
     if not request.topic.strip():
         raise ValueError("文章主题不能为空。")
     if request.word_count < 500 or request.word_count > 10000:
         raise ValueError("目标字数必须在 500 到 10000 之间。")
-    return project_db.create_project(asdict(request))
+    if orchestrator not in {"custom", "langgraph", "single_agent"}:
+        raise ValueError("orchestrator 必须是 custom、langgraph 或 single_agent。")
+    return project_db.create_project(
+        asdict(request),
+        approval_mode=approval_mode,
+        orchestrator=orchestrator,
+    )
 
 
 def _records_for_project(project_id: str) -> list[AgentRunRecord]:
@@ -810,33 +930,215 @@ def _records_for_project(project_id: str) -> list[AgentRunRecord]:
                 result_markdown=step["result_markdown"],
                 error_message=step["error_message"],
                 attempt_count=step["attempt_count"],
+                model_calls=step.get("model_calls", 0),
+                duration_ms=step.get("duration_ms", 0),
+                diff_text=step.get("diff_text", ""),
+                route_reason=step.get("route_reason", ""),
             )
         )
     return records
+
+
+def _workflow_state(project_id: str) -> WorkflowState:
+    project = project_db.get_project(project_id)
+    if project is None:
+        raise ValueError("写作项目不存在。")
+    return WorkflowState(
+        project_id=project_id,
+        status=project["status"],
+        current_step=project["current_step"],
+        approval_checkpoint=project.get("approval_checkpoint", ""),
+        rework_count=project.get("rework_count", 0),
+        orchestrator=project.get("orchestrator", "custom"),
+        warnings=project["warnings"],
+        error_message=project["error_message"],
+        metrics=project_db.project_metrics(project_id),
+    )
+
+
+def _approval_resolution(
+    project_id: str,
+    checkpoint: str,
+) -> dict[str, Any] | None:
+    for approval in reversed(project_db.list_approvals(project_id)):
+        if approval["checkpoint"] != checkpoint:
+            continue
+        if approval["status"] in {"approved", "edited"}:
+            return approval
+        if approval["status"] == "pending":
+            return None
+        if approval["status"] == "rejected":
+            return None
+    return None
+
+
+def _pause_for_approval(
+    project_id: str,
+    *,
+    checkpoint: str,
+    status: str,
+    payload: dict[str, Any],
+    progress_callback: ProgressCallback | None,
+) -> WorkflowState:
+    project_db.create_approval(
+        project_id,
+        checkpoint=checkpoint,
+        payload=payload,
+    )
+    project_db.update_project(
+        project_id,
+        status=status,
+        current_step=f"approval_{checkpoint}",
+        approval_checkpoint=checkpoint,
+        error_message="",
+    )
+    if progress_callback:
+        progress_callback(
+            f"approval_{checkpoint}",
+            "waiting",
+            "等待人工审批",
+        )
+    return _workflow_state(project_id)
+
+
+def _apply_plan_approval(
+    plan: WritingPlan,
+    approval: dict[str, Any] | None,
+) -> WritingPlan:
+    if not approval or approval["status"] != "edited":
+        return plan
+    patches = approval["decision"].get("patches", {})
+    patched = patches.get("plan", patches)
+    if not isinstance(patched, dict):
+        raise ValueError("写作计划审批补丁必须是 JSON 对象。")
+    merged = {**asdict(plan), **patched}
+    updated = _plan_from_dict(merged)
+    if not updated.character_targets:
+        raise ValueError("编辑后的写作计划必须至少包含一个主要人物。")
+    return updated
+
+
+def _apply_profile_approval(
+    profiles: list[CharacterProfile],
+    approval: dict[str, Any] | None,
+) -> list[CharacterProfile]:
+    if not approval or approval["status"] != "edited":
+        return profiles
+    patches = approval["decision"].get("patches", {})
+    raw_profiles = patches.get("character_profiles", patches)
+    if not isinstance(raw_profiles, list):
+        raise ValueError("人物档案审批补丁必须是 JSON 数组。")
+    updated = [
+        _character_profile_from_dict(item)
+        for item in raw_profiles
+        if isinstance(item, dict)
+    ]
+    if not updated:
+        raise ValueError("编辑后至少需要保留一个人物档案。")
+    return updated
+
+
+def _load_user_evidence(project_id: str) -> list[UserEvidence]:
+    return [
+        UserEvidence(
+            evidence_id=item["evidence_id"],
+            text=item["text"],
+            checkpoint=item["checkpoint"],
+            created_at=item["created_at"],
+        )
+        for item in project_db.list_user_evidence(project_id)
+    ]
+
+
+def _select_rework_route(review: ReviewReport) -> tuple[str, str, str] | None:
+    actionable = [
+        issue
+        for issue in review.issues
+        if issue.severity.lower() == "high"
+    ]
+    if review.overall_score >= 80 and not actionable:
+        return None
+    candidates = actionable or review.issues
+    priority = {"research": 0, "character": 1, "citation": 2, "writing": 3}
+    if not candidates:
+        return ("writing", "writer", f"审核得分 {review.overall_score} 低于 80")
+    issue = sorted(
+        candidates,
+        key=lambda item: priority.get(item.category, 3),
+    )[0]
+    category = (
+        issue.category if issue.category in _REVIEW_CATEGORIES else "writing"
+    )
+    return (
+        category,
+        _ROUTE_BY_CATEGORY[category],
+        issue.message,
+    )
+
+
+def _profiles_rework_output(
+    plan: WritingPlan,
+    selected_doc_ids: list[str] | None,
+    registry: _SourceRegistry,
+) -> tuple[dict[str, Any], str]:
+    profiles = [
+        generate_character_profile(name, plan, selected_doc_ids, registry)
+        for name in plan.character_targets
+    ]
+    return (
+        {
+            "character_profiles": [asdict(item) for item in profiles],
+            "source_catalog": [asdict(item) for item in registry.all()],
+        },
+        "\n\n".join(format_character_profile_markdown(item) for item in profiles),
+    )
 
 
 def run_writing_project(
     project_id: str,
     *,
     progress_callback: ProgressCallback | None = None,
-) -> WritingWorkflowResult:
+) -> WorkflowState:
     project = project_db.get_project(project_id)
     if project is None:
         raise ValueError("写作项目不存在。")
+    if project["status"] in {
+        "waiting_plan_approval",
+        "waiting_profile_approval",
+        "waiting_manual_intervention",
+        "completed",
+        "completed_with_warnings",
+    }:
+        return _workflow_state(project_id)
     request = _request_from_dict(project["request"])
     _preflight_project(project_id, request)
     selected_doc_ids = request.selected_doc_ids or None
 
+    rejected_feedback = ""
+    for item in reversed(project_db.list_approvals(project_id)):
+        if item["checkpoint"] == "plan" and item["status"] == "rejected":
+            rejected_feedback = _as_text(item["decision"].get("feedback"))
+            break
     plan_output = _execute_step(
         project_id,
         step_id="plan",
         step_order=10,
         agent_id="chief_editor",
         input_payload={"request": asdict(request)},
-        action=lambda: _plan_step_output(request),
+        action=lambda: _plan_step_output(request, rejected_feedback),
         progress_callback=progress_callback,
     )
     plan = _plan_from_dict(plan_output["plan"])
+    plan_approval = _approval_resolution(project_id, "plan")
+    if project["approval_mode"] and plan_approval is None:
+        return _pause_for_approval(
+            project_id,
+            checkpoint="plan",
+            status="waiting_plan_approval",
+            payload={"plan": asdict(plan)},
+            progress_callback=progress_callback,
+        )
+    plan = _apply_plan_approval(plan, plan_approval)
 
     registry = _SourceRegistry()
     research_output = _execute_step(
@@ -895,7 +1197,25 @@ def run_writing_project(
             ]
         )
 
+    profile_approval = _approval_resolution(project_id, "profiles")
+    if project["approval_mode"] and profile_approval is None:
+        return _pause_for_approval(
+            project_id,
+            checkpoint="profiles",
+            status="waiting_profile_approval",
+            payload={
+                "character_profiles": [
+                    asdict(item) for item in character_profiles
+                ]
+            },
+            progress_callback=progress_callback,
+        )
+    character_profiles = _apply_profile_approval(
+        character_profiles,
+        profile_approval,
+    )
     source_catalog = registry.all()
+    user_evidence = _load_user_evidence(project_id)
     draft_output = _execute_step(
         project_id,
         step_id="draft",
@@ -912,6 +1232,7 @@ def run_writing_project(
             research_briefs,
             character_profiles,
             source_catalog,
+            user_evidence,
         ),
         progress_callback=progress_callback,
     )
@@ -930,28 +1251,184 @@ def run_writing_project(
             character_profiles,
             source_catalog,
             draft,
+            user_evidence,
         ),
         progress_callback=progress_callback,
     )
     review = _review_from_dict(review_output["review"])
 
+    current_draft = draft
+    current_review = review
+    start_round = int(project.get("rework_count", 0)) + 1
+    for rework_round in range(start_round, MAX_REWORK_ROUNDS + 1):
+        route = _select_rework_route(current_review)
+        if route is None:
+            break
+        category, route_to, reason = route
+        project_db.add_route_event(
+            project_id,
+            rework_round=rework_round,
+            category=category,
+            route_to=route_to,
+            reason=reason,
+            snapshot={
+                "draft": asdict(current_draft),
+                "review": asdict(current_review),
+            },
+        )
+        project_db.update_project(
+            project_id,
+            status="running",
+            current_step=f"rework_{rework_round}",
+            rework_count=rework_round,
+        )
+
+        if category == "research":
+            research_output = _execute_step(
+                project_id,
+                step_id=f"rework_{rework_round}_research",
+                step_order=200 + rework_round * 10,
+                agent_id="researcher",
+                input_payload={"review": asdict(current_review)},
+                action=lambda: _research_step_output(
+                    plan,
+                    selected_doc_ids,
+                    registry,
+                ),
+                progress_callback=progress_callback,
+                route_reason=reason,
+            )
+            research_briefs = [
+                _research_brief_from_dict(item)
+                for item in _as_list(research_output.get("research_briefs"))
+                if isinstance(item, dict)
+            ]
+            registry = _SourceRegistry(
+                [
+                    _source_from_dict(item)
+                    for item in _as_list(research_output.get("source_catalog"))
+                    if isinstance(item, dict)
+                ]
+            )
+            source_catalog = registry.all()
+        elif category == "character":
+            profiles_output = _execute_step(
+                project_id,
+                step_id=f"rework_{rework_round}_profiles",
+                step_order=200 + rework_round * 10,
+                agent_id="character_curator",
+                input_payload={"review": asdict(current_review)},
+                action=lambda: _profiles_rework_output(
+                    plan,
+                    selected_doc_ids,
+                    registry,
+                ),
+                progress_callback=progress_callback,
+                route_reason=reason,
+            )
+            character_profiles = [
+                _character_profile_from_dict(item)
+                for item in _as_list(
+                    profiles_output.get("character_profiles")
+                )
+                if isinstance(item, dict)
+            ]
+            registry = _SourceRegistry(
+                [
+                    _source_from_dict(item)
+                    for item in _as_list(
+                        profiles_output.get("source_catalog")
+                    )
+                    if isinstance(item, dict)
+                ]
+            )
+            source_catalog = registry.all()
+
+        rework_output = _execute_step(
+            project_id,
+            step_id=f"rework_{rework_round}_write",
+            step_order=201 + rework_round * 10,
+            agent_id="writer",
+            input_payload={
+                "route_category": category,
+                "review": asdict(current_review),
+            },
+            action=lambda: _revise_step_output(
+                request,
+                current_draft,
+                current_review,
+                plan,
+                research_briefs,
+                character_profiles,
+                source_catalog,
+                user_evidence,
+            ),
+            progress_callback=progress_callback,
+            route_reason=reason,
+        )
+        current_draft = _draft_from_dict(rework_output["final_draft"])
+        next_review_output = _execute_step(
+            project_id,
+            step_id=f"rework_{rework_round}_review",
+            step_order=202 + rework_round * 10,
+            agent_id="reviewer",
+            input_payload={"draft": asdict(current_draft)},
+            action=lambda: _review_step_output(
+                request,
+                plan,
+                research_briefs,
+                character_profiles,
+                source_catalog,
+                current_draft,
+                user_evidence,
+            ),
+            progress_callback=progress_callback,
+            route_reason=reason,
+        )
+        current_review = _review_from_dict(next_review_output["review"])
+
+    remaining_route = _select_rework_route(current_review)
+    manual_approval = _approval_resolution(project_id, "manual_intervention")
+    if remaining_route is not None and manual_approval is None:
+        return _pause_for_approval(
+            project_id,
+            checkpoint="manual_intervention",
+            status="waiting_manual_intervention",
+            payload={
+                "draft": asdict(current_draft),
+                "review": asdict(current_review),
+                "route": {
+                    "category": remaining_route[0],
+                    "route_to": remaining_route[1],
+                    "reason": remaining_route[2],
+                },
+            },
+            progress_callback=progress_callback,
+        )
+    if manual_approval and manual_approval["status"] == "edited":
+        patched = manual_approval["decision"].get("patches", {})
+        raw_draft = patched.get("final_draft", patched)
+        if isinstance(raw_draft, dict) and raw_draft:
+            current_draft = _draft_from_dict(raw_draft)
+
     revise_output = _execute_step(
         project_id,
-        step_id="revise",
-        step_order=120,
+        step_id="final_revise",
+        step_order=300,
         agent_id="writer",
         input_payload={
-            "draft": asdict(draft),
-            "review": asdict(review),
+            "draft": asdict(current_draft),
+            "review": asdict(current_review),
         },
         action=lambda: _revise_step_output(
             request,
-            draft,
-            review,
+            current_draft,
+            current_review,
             plan,
             research_briefs,
             character_profiles,
             source_catalog,
+            user_evidence,
         ),
         progress_callback=progress_callback,
     )
@@ -963,18 +1440,23 @@ def run_writing_project(
             warnings.append(
                 f"{profile.name}存在资料缺口：{'；'.join(profile.evidence_gaps)}"
             )
-    unknown = _unknown_citations(final_draft, source_catalog)
+    unknown = _unknown_citations(final_draft, source_catalog, user_evidence)
     if unknown:
         warnings.append(f"终稿包含未知引用编号：{', '.join(unknown)}")
     if not final_draft.citations:
         warnings.append("终稿没有通过校验的正文引用。")
     warnings = _deduplicate(warnings)
-    final_markdown = format_final_article_markdown(final_draft, source_catalog)
+    final_markdown = format_final_article_markdown(
+        final_draft,
+        source_catalog,
+        user_evidence,
+    )
     status = "completed_with_warnings" if warnings else "completed"
     project_db.update_project(
         project_id,
         status=status,
         current_step="",
+        approval_checkpoint="",
         final_markdown=final_markdown,
         warnings=warnings,
         error_message="",
@@ -982,20 +1464,65 @@ def run_writing_project(
     if progress_callback:
         progress_callback("workflow", status, "人物文章写作流程已完成")
 
-    return WritingWorkflowResult(
-        project_id=project_id,
-        status=status,
-        request=request,
-        plan=plan,
-        research_briefs=research_briefs,
-        character_profiles=character_profiles,
-        source_catalog=source_catalog,
-        draft=draft,
-        review=review,
-        final_draft=final_draft,
-        final_markdown=final_markdown,
-        warnings=warnings,
-        records=_records_for_project(project_id),
+    return _workflow_state(project_id)
+
+
+def resume_writing_project(
+    project_id: str,
+    decision: ApprovalDecision,
+    *,
+    progress_callback: ProgressCallback | None = None,
+) -> WorkflowState:
+    project = project_db.get_project(project_id)
+    if project is None:
+        raise ValueError("写作项目不存在。")
+    pending = project_db.get_pending_approval(project_id)
+    if pending is None:
+        raise ValueError("当前项目没有待处理审批。")
+    if pending["checkpoint"] != decision.checkpoint:
+        raise ValueError(
+            f"当前等待 {pending['checkpoint']} 审批，不能提交 "
+            f"{decision.checkpoint} 决策。"
+        )
+    added_evidence = project_db.add_user_evidence(
+        project_id,
+        checkpoint=decision.checkpoint,
+        texts=decision.user_evidence,
+    )
+    decision_payload = {
+        "action": decision.action,
+        "checkpoint": decision.checkpoint,
+        "patches": decision.patches,
+        "user_evidence": added_evidence,
+        "feedback": decision.feedback,
+    }
+    status_map = {
+        "approve": "approved",
+        "edit": "edited",
+        "reject": "rejected",
+    }
+    project_db.decide_approval(
+        pending["approval_id"],
+        status=status_map[decision.action],
+        decision=decision_payload,
+    )
+    if decision.action == "reject":
+        minimum_order = {
+            "plan": 10,
+            "profiles": 20,
+            "manual_intervention": 100,
+        }[decision.checkpoint]
+        project_db.reset_steps_from(project_id, minimum_order)
+    project_db.update_project(
+        project_id,
+        status="running",
+        current_step="resume",
+        approval_checkpoint="",
+        error_message="",
+    )
+    return run_writing_project(
+        project_id,
+        progress_callback=progress_callback,
     )
 
 
@@ -1003,7 +1530,7 @@ def retry_writing_project(
     project_id: str,
     *,
     progress_callback: ProgressCallback | None = None,
-) -> WritingWorkflowResult:
+) -> WorkflowState:
     project = project_db.get_project(project_id)
     if project is None:
         raise ValueError("写作项目不存在。")
@@ -1017,6 +1544,11 @@ def get_writing_project(project_id: str) -> dict[str, Any] | None:
     if project is None:
         return None
     project["steps"] = project_db.list_steps(project_id)
+    project["approvals"] = project_db.list_approvals(project_id)
+    project["pending_approval"] = project_db.get_pending_approval(project_id)
+    project["user_evidence"] = project_db.list_user_evidence(project_id)
+    project["route_events"] = project_db.list_route_events(project_id)
+    project["metrics"] = project_db.project_metrics(project_id)
     return project
 
 
@@ -1028,8 +1560,11 @@ def delete_writing_project(project_id: str) -> bool:
     return project_db.delete_project(project_id)
 
 
-def _plan_step_output(request: ArticleRequest) -> tuple[dict[str, Any], str]:
-    plan = generate_writing_plan(request)
+def _plan_step_output(
+    request: ArticleRequest,
+    human_feedback: str = "",
+) -> tuple[dict[str, Any], str]:
+    plan = generate_writing_plan(request, human_feedback)
     return {"plan": asdict(plan)}, format_writing_plan_markdown(plan)
 
 
@@ -1075,6 +1610,7 @@ def _draft_step_output(
     research_briefs: list[ResearchBrief],
     character_profiles: list[CharacterProfile],
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> tuple[dict[str, Any], str]:
     draft = generate_draft(
         request,
@@ -1082,6 +1618,7 @@ def _draft_step_output(
         research_briefs,
         character_profiles,
         source_catalog,
+        user_evidence,
     )
     return {"draft": asdict(draft)}, format_draft_markdown(draft)
 
@@ -1093,6 +1630,7 @@ def _review_step_output(
     character_profiles: list[CharacterProfile],
     source_catalog: list[SourceSnippet],
     draft: DraftArticle,
+    user_evidence: list[UserEvidence] | None = None,
 ) -> tuple[dict[str, Any], str]:
     review = review_draft(
         request,
@@ -1101,6 +1639,7 @@ def _review_step_output(
         character_profiles,
         source_catalog,
         draft,
+        user_evidence,
     )
     return {"review": asdict(review)}, format_review_report_markdown(review)
 
@@ -1113,6 +1652,7 @@ def _revise_step_output(
     research_briefs: list[ResearchBrief],
     character_profiles: list[CharacterProfile],
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> tuple[dict[str, Any], str]:
     final_draft = revise_draft(
         request,
@@ -1122,6 +1662,7 @@ def _revise_step_output(
         research_briefs,
         character_profiles,
         source_catalog,
+        user_evidence,
     )
     return {"final_draft": asdict(final_draft)}, format_draft_markdown(final_draft)
 
@@ -1203,7 +1744,7 @@ def format_review_report_markdown(report: ReviewReport) -> str:
         for issue in report.issues:
             lines.append(
                 f"- [{issue.severity}] {issue.category}：{issue.message}；"
-                f"建议：{issue.suggested_fix}"
+                f"建议：{issue.suggested_fix}；路由：{issue.route_to}"
             )
     else:
         lines.append("- 未发现明显问题")
@@ -1223,10 +1764,16 @@ def _escape_table_cell(value: str) -> str:
 def format_final_article_markdown(
     draft: DraftArticle,
     source_catalog: list[SourceSnippet],
+    user_evidence: list[UserEvidence] | None = None,
 ) -> str:
     valid_ids = set(draft.citations)
     cited_sources = [
         source for source in source_catalog if source.source_id in valid_ids
+    ]
+    cited_user_evidence = [
+        evidence
+        for evidence in (user_evidence or [])
+        if evidence.evidence_id in valid_ids
     ]
     lines = [
         f"# {draft.title}",
@@ -1238,26 +1785,42 @@ def format_final_article_markdown(
         "## 来源",
         "",
     ]
-    if not cited_sources:
+    if not cited_sources and not cited_user_evidence:
         lines.append("本文没有通过校验的来源引用。")
         return "\n".join(lines)
-    lines.extend(
-        [
-            "| 编号 | 文件 | 位置 | 片段 |",
-            "|---|---|---|---|",
-        ]
-    )
-    for source in cited_sources:
-        location_parts = []
-        if source.page:
-            location_parts.append(f"第 {source.page} 页")
-        if source.heading:
-            location_parts.append(source.heading)
-        chunk_index = source.chunk_id.rsplit(":", 1)[-1]
-        location_parts.append(f"片段 {chunk_index}")
-        lines.append(
-            f"| [{source.source_id}] | {_escape_table_cell(source.file_name)} | "
-            f"{_escape_table_cell('，'.join(location_parts))} | "
-            f"{_escape_table_cell(_clip_text(source.text, 180))} |"
+    if cited_sources:
+        lines.extend(
+            [
+                "| 编号 | 文件 | 位置 | 片段 |",
+                "|---|---|---|---|",
+            ]
         )
+        for source in cited_sources:
+            location_parts = []
+            if source.page:
+                location_parts.append(f"第 {source.page} 页")
+            if source.heading:
+                location_parts.append(source.heading)
+            chunk_index = source.chunk_id.rsplit(":", 1)[-1]
+            location_parts.append(f"片段 {chunk_index}")
+            lines.append(
+                f"| [{source.source_id}] | {_escape_table_cell(source.file_name)} | "
+                f"{_escape_table_cell('，'.join(location_parts))} | "
+                f"{_escape_table_cell(_clip_text(source.text, 180))} |"
+            )
+    if cited_user_evidence:
+        lines.extend(
+            [
+                "",
+                "### 用户补充证据",
+                "",
+                "| 编号 | 审批点 | 内容 |",
+                "|---|---|---|",
+            ]
+        )
+        for evidence in cited_user_evidence:
+            lines.append(
+                f"| [{evidence.evidence_id}] | {evidence.checkpoint} | "
+                f"{_escape_table_cell(_clip_text(evidence.text, 180))} |"
+            )
     return "\n".join(lines)
